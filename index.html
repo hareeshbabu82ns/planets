@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Solar System 3D — accurate interactive orrery</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='22' fill='%23ffcc55'/><ellipse cx='50' cy='50' rx='46' ry='14' fill='none' stroke='%239fd8e0' stroke-width='4'/></svg>" />
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <div id="labels"></div>
+
+    <header id="topbar">
+      <div class="brand">Solar System <b>3D</b></div>
+      <div class="seg" id="modeSeg" title="Camera mode (C)">
+        <button data-mode="orbit" title="Orbit the focused body — drag to rotate 360°, right-drag to pan, wheel to zoom">Orbit</button>
+        <button data-mode="fly" title="Free flight — WASD move, R/F up/down, Q/E roll, drag to look, Shift = fast">Free fly</button>
+        <button data-mode="pov" title="Stand at a body's centre and look at the sky from its perspective">View from…</button>
+      </div>
+      <div id="povCtl" class="hidden">
+        <label>From <select id="povViewer"></select></label>
+        <label>looking at <select id="povTarget"></select></label>
+        <label>Observer <select id="povObs"><option value="center">at centre</option><option value="surface">on surface</option></select></label>
+        <span id="povLL" class="hidden">
+          <label>lat <input id="povLat" type="number" step="0.01" min="-90" max="90" style="width:72px" /></label>
+          <label>lon <input id="povLon" type="number" step="0.01" min="-180" max="180" style="width:78px" /></label>
+          <button id="povGeo" title="Use my location">My location</button>
+        </span>
+        <label title="Field of view (wheel to zoom)">FOV <input id="povFov" type="range" min="-2.3" max="2.08" step="0.01" /> <span id="povFovVal"></span></label>
+      </div>
+      <div class="spacer"></div>
+      <span id="srcChip" class="chip" title="Ephemeris source"></span>
+      <span id="fps" class="chip dim"></span>
+      <button id="btnJyotish" class="iconbtn" title="Jyotish panel: Grahas, Rashi, Nakshatra, Tithi (J)">ज्यो</button>
+      <button id="btnSettings" class="iconbtn" title="Settings">⚙</button>
+      <button id="btnHelp" class="iconbtn" title="Help & controls (H)">?</button>
+    </header>
+
+    <aside id="bodyList" class="panel">
+      <input id="search" type="search" placeholder="Search bodies…" autocomplete="off" />
+      <div id="tree"></div>
+    </aside>
+
+    <aside id="info" class="panel hidden"></aside>
+    <aside id="settings" class="panel hidden"></aside>
+    <aside id="jyotish" class="panel hidden"></aside>
+
+    <div id="help" class="modal hidden">
+      <div class="modal-body">
+        <h2>Controls</h2>
+        <div class="cols">
+          <div>
+            <h3>Mouse / touch</h3>
+            <ul>
+              <li><b>Drag</b> — rotate 360° (orbit) / look around (fly, view-from)</li>
+              <li><b>Right-drag</b> or <b>Shift+drag</b> — pan</li>
+              <li><b>Wheel / pinch</b> — zoom (orbit), FOV telescope zoom (view-from), speed (fly)</li>
+              <li><b>Click</b> a body or label — show info</li>
+              <li><b>Double-click</b> — fly to body</li>
+            </ul>
+            <h3>Camera</h3>
+            <ul>
+              <li><b>C</b> — cycle camera mode</li>
+              <li><b>W A S D</b> — fly forward/left/back/right (switches to Free fly)</li>
+              <li><b>R / F</b> — fly up / down &nbsp; <b>Q / E</b> — roll</li>
+              <li><b>Shift</b> fast, <b>Alt</b> slow</li>
+              <li><b>Arrow keys</b> — rotate / look</li>
+              <li><b>+ / −</b> — zoom</li>
+              <li><b>0–9</b> — Sun, Mercury … Neptune, Pluto</li>
+              <li><b>Esc</b> — back to orbiting the selected body</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Time</h3>
+            <ul>
+              <li><b>Space</b> — play / pause</li>
+              <li><b>[ / ]</b> — slower / faster (negative = backwards)</li>
+              <li><b>\</b> — reverse direction</li>
+              <li><b>N</b> — jump to now (real-time)</li>
+              <li><b>, / .</b> — step back / forward by the step unit</li>
+              <li>Drag the <b>scrubber</b> to sweep through time; click the date to type an exact date & time</li>
+            </ul>
+            <h3>Display</h3>
+            <ul>
+              <li><b>L</b> labels · <b>O</b> orbits · <b>T</b> true/enhanced scale · <b>J</b> Jyotish panel · <b>H</b> help</li>
+            </ul>
+            <h3>Accuracy</h3>
+            <p>Analytic mode: planets & Pluto from VSOP87/astronomy-engine (≈arc-seconds), Moon from ELP, Galilean moons from L1.2;
+              other moons from a model fitted to JPL Horizons for 1900–2100 (most within ~0.2°). JPL Horizons mode streams DE441 / satellite
+              ephemerides from NASA JPL (needs internet), falling back to analytic while loading.</p>
+          </div>
+        </div>
+        <button class="close" data-close="help">Close</button>
+      </div>
+    </div>
+
+    <footer id="timebar">
+      <div class="tb-row">
+        <div class="tb-btns">
+          <button id="tStepBack" title="Step back (,)"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 5h2v14H6zM20 5v14l-10-7z"/></svg></button>
+          <button id="tSlower" title="Slower / reverse ([)"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M11 5v14L2 12zM22 5v14l-9-7z"/></svg></button>
+          <button id="tPlay" title="Play / pause (Space)"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></button>
+          <button id="tFaster" title="Faster (])"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M13 5v14l9-7zM2 5v14l9-7z"/></svg></button>
+          <button id="tStepFwd" title="Step forward (.)"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M16 5h2v14h-2zM4 5v14l10-7z"/></svg></button>
+          <select id="tStepUnit" title="Step size">
+            <option value="60">1 min</option>
+            <option value="3600">1 hour</option>
+            <option value="86400" selected>1 day</option>
+            <option value="604800">1 week</option>
+            <option value="month">1 month</option>
+            <option value="year">1 year</option>
+          </select>
+        </div>
+        <div id="tRate" class="rate" title="Simulation speed"></div>
+        <button id="tNow" class="now" title="Jump to the current time (N)">Now</button>
+        <div class="datebox">
+          <div id="tDate" class="date" title="Click to set an exact date & time"></div>
+          <div id="tDateUtc" class="date-utc"></div>
+          <div id="tEdit" class="hidden">
+            <input id="tInput" type="datetime-local" step="1" />
+            <select id="tZone"><option value="local">Local</option><option value="utc">UTC</option></select>
+            <button id="tGo">Go</button>
+            <button id="tCancel">✕</button>
+          </div>
+        </div>
+      </div>
+      <div class="tb-row scrub">
+        <select id="tRange" title="Scrubber range">
+          <option value="3600">± 1 hour</option>
+          <option value="86400">± 1 day</option>
+          <option value="2592000" selected>± 1 month</option>
+          <option value="31557600">± 1 year</option>
+          <option value="315576000">± 10 years</option>
+          <option value="3155760000">± 100 years</option>
+          <option value="31557600000">± 1000 years</option>
+        </select>
+        <input id="tScrub" type="range" min="-1000" max="1000" value="0" step="1" title="Drag to scrub through time" />
+        <span id="tScrubVal" class="scrubval"></span>
+      </div>
+    </footer>
+
+    <div id="toast"></div>
+    <div id="loading"><div class="spinner"></div><div id="loadingText">Loading the Solar System…</div></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
