@@ -48,7 +48,7 @@ export class CameraRig {
   private orientT: { t: number; q0: THREE.Quaternion } | null = null;
   onModeChange: (m: CamMode) => void = () => {};
 
-  constructor(private world: RigWorld) {}
+  constructor(readonly world: RigWorld) {}
 
   private camAxis(base: THREE.Vector3, out = new THREE.Vector3()) {
     return out.copy(base).applyQuaternion(this.quat);

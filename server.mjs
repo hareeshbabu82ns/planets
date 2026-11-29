@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(ROOT, 'dist');
-const CACHE = path.join(ROOT, '.cache', 'horizons');
+const CACHE = process.env.CACHE_DIR || path.join(ROOT, '.cache', 'horizons');
 const PORT = Number(process.env.PORT || 5501);
 const HOST = process.env.HOST || '0.0.0.0';
 fs.mkdirSync(CACHE, { recursive: true });
@@ -111,6 +111,7 @@ function send(res, code, type, body, extra = {}) {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/healthz') return send(res, 200, 'text/plain', 'ok', { 'Cache-Control': 'no-store' });
   if (url.pathname === '/api/horizons') {
     const p = url.searchParams;
     const cmd = p.get('cmd') || '';
@@ -143,6 +144,8 @@ const server = http.createServer(async (req, res) => {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': st.size,
       'Cache-Control': longCache ? 'public, max-age=604800' : 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      ...(ext === '.html' ? { 'Permissions-Policy': 'xr-spatial-tracking=(self), geolocation=(self)' } : {}),
     });
     fs.createReadStream(file).pipe(res);
   } catch {
@@ -151,3 +154,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => console.log(`Solar System 3D running at http://${HOST}:${PORT}`));
+// graceful shutdown for containers (docker stop sends SIGTERM)
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => server.close(() => process.exit(0)).closeAllConnections?.());

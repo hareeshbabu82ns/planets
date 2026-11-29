@@ -33,6 +33,12 @@ input[type='range'] { accent-color: var(--accent); }
 .lbl.sel .n { color: var(--accent); font-weight: 600; }
 .lbl.sky { pointer-events: none; color: #c8a2ff; font-size: 12px; opacity: 0.85; }
 .lbl.sky .h { color: #b48cf0; }
+.lbl.sky.nak { color: #ffd38a; font-size: 11px; }
+.lbl.sky.nak .h { color: #d9a45a; font-size: 9.5px; }
+.lbl.sky.rfig { color: #d6bcff; font-size: 11px; opacity: 0.7; }
+.lbl.sky.rfig .h { font-size: 9.5px; }
+.lbl.sky.star { color: #a8e2ff; font-size: 11px; }
+.lbl.sky.star .h { color: #6fb7ff; font-size: 9.5px; }
 .lbl.node .n { color: #ff8fa3; }
 
 /* top bar */
@@ -116,8 +122,6 @@ input[type='range'] { accent-color: var(--accent); }
 .date:hover { color: var(--accent); }
 .date-utc { color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
 #tEdit { display: flex; gap: 4px; align-items: center; }
-.scrub input[type='range'] { flex: 1; }
-.scrubval { min-width: 110px; color: var(--dim); font-variant-numeric: tabular-nums; text-align: right; }
 
 /* modal */
 .modal { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 20; display: flex; align-items: center; justify-content: center; }
@@ -149,3 +153,17 @@ input[type='range'] { accent-color: var(--accent); }
 body.pov #bodyList, body.pov #info, body.pov #settings { top: 96px; }
 #povLL { display: inline-flex; gap: 8px; align-items: center; }
 #povLL.hidden { display: none !important; }
+
+.tape-row { margin-top: 6px; flex-wrap: nowrap; }
+#tTape { flex: 1; min-width: 120px; height: 40px; border-radius: 6px; cursor: grab; touch-action: none;
+  background: linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.02)); border: 1px solid rgba(255,255,255,0.1); }
+#tTape.drag { cursor: grabbing; }
+#tZoneSel { max-width: 210px; }
+.lbl.axis { pointer-events: none; font-size: 11px; }
+.lbl.axis.spin .n { color: #5fe0ff; }
+.lbl.axis.main .n { color: #ffd36b; }
+.lbl.axis .h { color: #9fb3c8; font-size: 9.5px; }
+#dragLock { position: fixed; left: 50%; top: 56px; transform: translateX(-50%); padding: 3px 10px; border-radius: 12px; font-size: 12px;
+  background: rgba(20, 28, 44, 0.85); color: var(--accent); border: 1px solid rgba(255, 200, 87, 0.4); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+#dragLock.show { opacity: 1; }
+.dim { color: var(--dim); font-size: 12px; }

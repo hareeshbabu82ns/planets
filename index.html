@@ -31,7 +31,10 @@
       <div class="spacer"></div>
       <span id="srcChip" class="chip" title="Ephemeris source"></span>
       <span id="fps" class="chip dim"></span>
+      <button id="btnReset" class="iconbtn" title="Reset view: from Earth towards the Sun, ecliptic horizontal (V)">⟲</button>
+      <button id="btnTop" class="iconbtn" title="Top view: look down on the whole Solar System (U)">⊙</button>
       <button id="btnJyotish" class="iconbtn" title="Jyotish panel: Grahas, Rashi, Nakshatra, Tithi (J)">ज्यो</button>
+      <button id="btnVR" class="iconbtn hidden" title="Enter immersive VR (WebXR headset such as Meta Quest; needs https)">VR</button>
       <button id="btnSettings" class="iconbtn" title="Settings">⚙</button>
       <button id="btnHelp" class="iconbtn" title="Help & controls (H)">?</button>
     </header>
@@ -67,22 +70,36 @@
               <li><b>Arrow keys</b> — rotate / look</li>
               <li><b>+ / −</b> — zoom</li>
               <li><b>0–9</b> — Sun, Mercury … Neptune, Pluto</li>
+              <li><b>V</b> or <b>⟲</b> — reset to the initial view</li>
+              <li><b>U</b> or <b>⊙</b> — top view of the whole Solar System</li>
+              <li>Hold <b>X</b> (or <b>Ctrl</b>) while dragging — horizontal only; hold <b>Y</b> (or <b>Alt</b>) — vertical only</li>
               <li><b>Esc</b> — back to orbiting the selected body</li>
+              <li>View from… <b>on surface</b>: the ground is hidden so the whole sky stays visible; a green horizon ring with N/E/S/W marks the horizon</li>
             </ul>
           </div>
           <div>
             <h3>Time</h3>
             <ul>
               <li><b>Space</b> — play / pause</li>
-              <li><b>[ / ]</b> — slower / faster (negative = backwards)</li>
+              <li><b>[ / ]</b> — slower / faster by one step-size unit per second (e.g. 1 day/s, 2 days/s…; negative = backwards)</li>
+              <li>Changing the <b>step size</b> while fast-forwarding sets the speed to 1 unit/s</li>
               <li><b>\</b> — reverse direction</li>
               <li><b>N</b> — jump to now (real-time)</li>
               <li><b>, / .</b> — step back / forward by the step unit</li>
-              <li>Drag the <b>scrubber</b> to sweep through time; click the date to type an exact date & time</li>
+              <li><b>Timeline</b>: drag it left/right to move through time (the centre line is the current sim time), click a point to jump there, wheel over it to zoom the span; the green mark is real “now”</li>
+              <li>Pick a <b>time zone</b> (UTC±hh:mm) on the right of the timeline; click the date to type an exact date & time in that zone</li>
             </ul>
             <h3>Display</h3>
             <ul>
-              <li><b>L</b> labels · <b>O</b> orbits · <b>T</b> true/enhanced scale · <b>J</b> Jyotish panel · <b>H</b> help</li>
+              <li><b>L</b> labels · <b>O</b> orbits · <b>T</b> true/enhanced scale · <b>J</b> Jyotish panel · <b>K</b> Nakshatras, Rashi figures & Hindu stars · <b>H</b> help</li>
+            </ul>
+            <h3>VR (Meta Quest & other WebXR headsets)</h3>
+            <ul>
+              <li>Open the app over <b>https</b> in the headset browser and press <b>VR</b></li>
+              <li><b>Point + trigger / pinch</b> — select a body; tap twice to go there · <b>trigger/pinch + drag</b> — grab and turn the view</li>
+              <li><b>Both hands pinch + pull apart</b> — zoom · <b>left stick</b> — orbit/zoom (fly: move) · <b>right stick</b> — snap turn, ↑/↓ time speed</li>
+              <li><b>A/X</b> go to selected · <b>B/Y</b> hide menu · look <b>down</b> for the time & mode menu</li>
+              <li>Big moves fade briefly instead of flying, and the horizon always stays level, to avoid motion sickness</li>
             </ul>
             <h3>Accuracy</h3>
             <p>Analytic mode: planets & Pluto from VSOP87/astronomy-engine (≈arc-seconds), Moon from ELP, Galilean moons from L1.2;
@@ -118,28 +135,31 @@
           <div id="tDateUtc" class="date-utc"></div>
           <div id="tEdit" class="hidden">
             <input id="tInput" type="datetime-local" step="1" />
-            <select id="tZone"><option value="local">Local</option><option value="utc">UTC</option></select>
+            <span id="tEditZone" class="dim"></span>
             <button id="tGo">Go</button>
             <button id="tCancel">✕</button>
           </div>
         </div>
       </div>
-      <div class="tb-row scrub">
-        <select id="tRange" title="Scrubber range">
-          <option value="3600">± 1 hour</option>
-          <option value="86400">± 1 day</option>
-          <option value="2592000" selected>± 1 month</option>
-          <option value="31557600">± 1 year</option>
-          <option value="315576000">± 10 years</option>
-          <option value="3155760000">± 100 years</option>
-          <option value="31557600000">± 1000 years</option>
+      <div class="tb-row tape-row">
+        <select id="tSpan" title="How much time the timeline shows (or scroll the wheel over it)">
+          <option value="3600000">1 hour</option>
+          <option value="21600000">6 hours</option>
+          <option value="86400000">1 day</option>
+          <option value="604800000">1 week</option>
+          <option value="2629800000" selected>1 month</option>
+          <option value="31557600000">1 year</option>
+          <option value="315576000000">10 years</option>
+          <option value="3155760000000">100 years</option>
+          <option value="31557600000000">1000 years</option>
         </select>
-        <input id="tScrub" type="range" min="-1000" max="1000" value="0" step="1" title="Drag to scrub through time" />
-        <span id="tScrubVal" class="scrubval"></span>
+        <canvas id="tTape" title="Drag the timeline to move through time · click a point to jump there · wheel to zoom"></canvas>
+        <select id="tZoneSel" title="Time zone used for the date display, timeline and date entry"></select>
       </div>
     </footer>
 
     <div id="toast"></div>
+    <div id="dragLock"></div>
     <div id="loading"><div class="spinner"></div><div id="loadingText">Loading the Solar System…</div></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

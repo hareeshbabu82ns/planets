@@ -7,9 +7,12 @@ import { analyticPosition, astroTime, setMoonFits, eqjToEcl, eclToEqj, hasFit } 
 import type { V3, MoonFit } from './ephemeris.ts';
 import { HorizonsProvider } from './horizons.ts';
 import { CameraRig } from './camera.ts';
+import { VRSystem } from './vr.ts';
+import type { VRInfo, VRListItem } from './vr.ts';
 import type { CamMode } from './camera.ts';
 import { shared, makeBodyMaterial, makeRingMaterial, makeMarkerMaterial, makeStarMaterial, makeMilkyWayMaterial } from './shaders.ts';
 import { proceduralTexture, glowTexture } from './textures.ts';
+import { NAKSHATRA_FIGURES, RASHI_FIGURES, HINDU_STARS, SAPTARISHI_LINES, type Figure } from './skyfigures.ts';
 import { RASHIS, NAKSHATRAS, VARAS, lahiriAyanamsa, precessionLongitude, meanRahu, sidereal, tithi, fmtDeg, norm360 } from './hindu.ts';
 
 // ------------------------------------------------------------------------------------------------
@@ -24,6 +27,9 @@ interface Settings {
   hindu: boolean;
   devanagari: boolean;
   moons: boolean;
+  earthMoon: boolean;
+  otherPlanets: boolean;
+  earthAxes: boolean;
   minorMoons: boolean;
   dwarfs: boolean;
   stars: boolean;
@@ -32,6 +38,9 @@ interface Settings {
   grid: boolean;
   rahuKetu: boolean;
   zodiac: boolean;
+  nakshatras: boolean;
+  rashiFigures: boolean;
+  hinduStars: boolean;
   ambient: number;
   clouds: boolean;
   nightLights: boolean;
@@ -42,8 +51,8 @@ interface Settings {
 }
 const DEFAULTS: Settings = {
   ephem: 'analytic', scale: 'enhanced', magnify: 50, textures: true, orbits: true, labels: true, hindu: true, devanagari: false,
-  moons: true, minorMoons: false, dwarfs: true, stars: true, milkyway: true, constellations: false, grid: false, rahuKetu: false,
-  zodiac: false, ambient: 0.06, clouds: true, nightLights: true, shadows: true, atmospheres: true, turntable: false, quality: 'high',
+  moons: true, earthMoon: true, otherPlanets: true, earthAxes: true, minorMoons: false, dwarfs: true, stars: true, milkyway: true, constellations: false, grid: false, rahuKetu: false,
+  zodiac: false, nakshatras: false, rashiFigures: false, hinduStars: false, ambient: 0.06, clouds: true, nightLights: true, shadows: true, atmospheres: true, turntable: false, quality: 'high',
 };
 const settings: Settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('ss3d.settings') || '{}') };
 const saveSettings = () => localStorage.setItem('ss3d.settings', JSON.stringify(settings));
@@ -55,7 +64,9 @@ const DEG = Math.PI / 180;
 /** ecliptic (x,y,z) -> three (x, z, -y) */
 const toThree = (v: V3, out = new THREE.Vector3()) => out.set(v[0], v[2], -v[1]);
 const toEcl = (v: THREE.Vector3): V3 => [v.x, -v.z, v.y];
+let vrToast: ((m: string) => void) | null = null;
 function toast(msg: string) {
+  vrToast?.(msg);
   const t = $('toast');
   t.textContent = msg;
   t.classList.add('show');
@@ -87,6 +98,7 @@ const texLoader = new THREE.TextureLoader();
 const maxAniso = renderer.capabilities.getMaxAnisotropy();
 
 function setPixelRatio() {
+  if (renderer.xr.isPresenting) return; // the headset decides the size while presenting
   const pr = Math.min(window.devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1);
   renderer.setPixelRatio(pr);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
@@ -331,16 +343,120 @@ const zodiacGroup = new THREE.Group();
 }
 const zodiacTicks = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xb48cf0, transparent: true, opacity: 0.6, depthWrite: false }));
 zodiacGroup.add(zodiacTicks);
-const skyLabels: { el: HTMLDivElement; dir: THREE.Vector3 }[] = [];
-for (let i = 0; i < 12; i++) {
+type SkyKind = 'rashi' | 'nak' | 'rfig' | 'star';
+const skyLabels: { el: HTMLDivElement; dir: THREE.Vector3; kind: SkyKind }[] = [];
+function addSkyLabel(kind: SkyKind, dir = new THREE.Vector3()) {
   const el = document.createElement('div');
-  el.className = 'lbl sky';
+  el.className = `lbl sky ${kind}`;
   labelsEl.appendChild(el);
-  skyLabels.push({ el, dir: new THREE.Vector3() });
+  const l = { el, dir, kind };
+  skyLabels.push(l);
+  return l;
 }
+for (let i = 0; i < 12; i++) addSkyLabel('rashi');
+
+// Nakshatra asterisms, Rashi constellation figures and notable Hindu stars (J2000 star positions)
+function ringTexture(color: string) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d')!;
+  g.strokeStyle = color;
+  g.lineWidth = 7;
+  g.beginPath();
+  g.arc(32, 32, 24, 0, Math.PI * 2);
+  g.stroke();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+function figureGroup(figs: Figure[], lineColor: number, opacity: number, r: number) {
+  const seg: number[] = [];
+  for (const f of figs)
+    for (const l of f.lines)
+      for (let k = 0; k + 1 < l.length; k++) {
+        const a = f.stars[l[k]], b = f.stars[l[k + 1]];
+        raDecToThree(a[0], a[1], r).toArray(seg, seg.length);
+        raDecToThree(b[0], b[1], r).toArray(seg, seg.length);
+      }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(seg, 3));
+  const ls = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: lineColor, transparent: true, opacity, depthWrite: false, depthTest: false }));
+  ls.renderOrder = 3;
+  return ls;
+}
+function figureCentroid(f: Figure) {
+  const c = new THREE.Vector3();
+  for (const st of Object.values(f.stars)) c.add(raDecToThree(st[0], st[1], 1));
+  return c.normalize();
+}
+function ringPoints(dirs: THREE.Vector3[], color: string, size: number) {
+  const pos: number[] = [];
+  for (const d of dirs) d.clone().multiplyScalar(SKY_R * 0.997).toArray(pos, pos.length);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ map: ringTexture(color), size, sizeAttenuation: false, transparent: true, depthWrite: false, depthTest: false }));
+  p.renderOrder = 4;
+  return p;
+}
+
+const nakshatraGroup = new THREE.Group();
+nakshatraGroup.add(figureGroup(NAKSHATRA_FIGURES, 0xf0b45a, 0.75, SKY_R * 0.996));
+const nakLabels = NAKSHATRA_FIGURES.map((f) => ({ f, l: addSkyLabel('nak', figureCentroid(f)) }));
+nakshatraGroup.add(ringPoints(NAKSHATRA_FIGURES.map((f) => raDecToThree(f.stars[f.yoga!][0], f.stars[f.yoga!][1], 1)), '#ffc857', 14));
+// 27 sidereal nakshatra divisions (13°20′ each) along the ecliptic
+const nakTicks = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xf0b45a, transparent: true, opacity: 0.45, depthWrite: false }));
+nakshatraGroup.add(nakTicks);
+nakshatraGroup.add(zodiacGroup.children[0].clone());
+skyScene.add(nakshatraGroup);
+
+const rashiFigGroup = figureGroup(RASHI_FIGURES, 0xb48cf0, 0.6, SKY_R * 0.9965);
+skyScene.add(rashiFigGroup);
+const rashiFigLabels = RASHI_FIGURES.map((f, i) => ({ f, i, l: addSkyLabel('rfig', figureCentroid(f)) }));
+
+const hinduStarGroup = new THREE.Group();
+{
+  const dirs = HINDU_STARS.map((h) => raDecToThree(h.ra, h.dec, 1));
+  hinduStarGroup.add(ringPoints(dirs, '#7fd4ff', 12));
+  const seg: number[] = [];
+  for (const l of SAPTARISHI_LINES)
+    for (let k = 0; k + 1 < l.length; k++) {
+      dirs[l[k]].clone().multiplyScalar(SKY_R * 0.996).toArray(seg, seg.length);
+      dirs[l[k + 1]].clone().multiplyScalar(SKY_R * 0.996).toArray(seg, seg.length);
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(seg, 3));
+  const ls = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x7fd4ff, transparent: true, opacity: 0.6, depthWrite: false, depthTest: false }));
+  ls.renderOrder = 3;
+  hinduStarGroup.add(ls);
+  skyScene.add(hinduStarGroup);
+}
+const hinduStarLabels = HINDU_STARS.map((h) => ({ h, l: addSkyLabel('star', raDecToThree(h.ra, h.dec, 1)) }));
+
+function updateSkyLabelText() {
+  const dv = settings.devanagari;
+  nakLabels.forEach(({ f, l }, i) => {
+    l.el.innerHTML = `<span class="n">${i + 1}. ${f.name}${dv ? ' ' + f.deva : ''}</span><span class="h">${f.yogaName}</span>`;
+  });
+  rashiFigLabels.forEach(({ f, i, l }) => {
+    l.el.innerHTML = `<span class="n">${f.name}${dv ? ' ' + f.deva : ''}</span><span class="h">${RASHIS[i][2]} (constellation)</span>`;
+  });
+  hinduStarLabels.forEach(({ h, l }) => {
+    l.el.innerHTML = `<span class="n">${h.name}${dv ? ' ' + h.deva : ''}</span><span class="h">${h.western}</span>`;
+  });
+}
+
 function updateZodiac(tt: number) {
   // sidereal 0° (start of Mesha) in J2000 ecliptic longitude: ayanamsa - precession
   const off = lahiriAyanamsa(tt) - precessionLongitude(tt);
+  const nseg: number[] = [];
+  for (let i = 0; i < 27; i++) {
+    const L = (off + (i * 360) / 27) * DEG;
+    for (const b of [-3, 3]) {
+      const v = toThree([Math.cos(L) * Math.cos(b * DEG), Math.sin(L) * Math.cos(b * DEG), Math.sin(b * DEG)]).multiplyScalar(SKY_R * 0.998);
+      nseg.push(v.x, v.y, v.z);
+    }
+  }
+  nakTicks.geometry.setAttribute('position', new THREE.Float32BufferAttribute(nseg, 3));
   const seg: number[] = [];
   for (let i = 0; i < 12; i++) {
     const L = (off + i * 30) * DEG;
@@ -385,6 +501,43 @@ nodeLine.frustumCulled = false;
 scene.add(nodeLine);
 const rahuPos = new THREE.Vector3(), ketuPos = new THREE.Vector3();
 
+// Earth's rotation axis + equator (tilted with the Earth) and the ecliptic-normal "main" axis
+const earthAxes = new THREE.Group();
+const earthSpinAxes = new THREE.Group();
+{
+  const axisMat = new THREE.LineBasicMaterial({ color: 0x5fe0ff, transparent: true, opacity: 0.9 });
+  earthSpinAxes.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -1.9, 0), new THREE.Vector3(0, 1.9, 0)]), axisMat));
+  const eq: THREE.Vector3[] = [];
+  for (let i = 0; i <= 128; i++) eq.push(new THREE.Vector3(Math.cos((i / 128) * 2 * Math.PI) * 1.02, 0, Math.sin((i / 128) * 2 * Math.PI) * 1.02));
+  earthSpinAxes.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(eq), new THREE.LineBasicMaterial({ color: 0x5fe0ff, transparent: true, opacity: 0.45 })));
+  // north-pole tip marker
+  earthSpinAxes.add(new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.2, 12).translate(0, 2.0, 0), new THREE.MeshBasicMaterial({ color: 0x5fe0ff })));
+  earthAxes.add(earthSpinAxes);
+  const main = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -1.6, 0), new THREE.Vector3(0, 1.6, 0)]),
+    new THREE.LineDashedMaterial({ color: 0xffd36b, dashSize: 0.08, gapSize: 0.06, transparent: true, opacity: 0.85 }));
+  main.computeLineDistances();
+  earthAxes.add(main);
+  const ecl: THREE.Vector3[] = [];
+  for (let i = 0; i <= 128; i++) ecl.push(new THREE.Vector3(Math.cos((i / 128) * 2 * Math.PI) * 1.35, 0, Math.sin((i / 128) * 2 * Math.PI) * 1.35));
+  earthAxes.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(ecl), new THREE.LineBasicMaterial({ color: 0xffd36b, transparent: true, opacity: 0.35 })));
+  earthAxes.traverse((o) => (o.frustumCulled = false));
+  scene.add(earthAxes);
+}
+const axisLabels = {
+  spin: Object.assign(document.createElement('div'), { className: 'lbl axis spin', innerHTML: '<span class="n">Rotation axis</span><span class="h">23.4° tilt · N</span>' }),
+  main: Object.assign(document.createElement('div'), { className: 'lbl axis main', innerHTML: '<span class="n">Ecliptic axis</span><span class="h">orbit normal</span>' }),
+};
+labelsEl.append(axisLabels.spin, axisLabels.main);
+const axisTip = new THREE.Vector3();
+function placeAxisLabel(el: HTMLDivElement, world: THREE.Vector3, camPos: THREE.Vector3, W: number, H: number) {
+  axisTip.copy(world).sub(camPos).applyMatrix4(camera.matrixWorldInverse);
+  if (axisTip.z >= 0) { el.style.display = 'none'; return; }
+  axisTip.applyMatrix4(camera.projectionMatrix);
+  const x = (axisTip.x * 0.5 + 0.5) * W, y = (-axisTip.y * 0.5 + 0.5) * H;
+  el.style.display = x > 0 && x < W && y > 0 && y < H ? '' : 'none';
+  el.style.transform = `translate(${x + 6}px, ${y - 8}px)`;
+}
+
 const grid = new THREE.Group();
 {
   const mat = new THREE.LineBasicMaterial({ color: 0x3a5a8a, transparent: true, opacity: 0.35, depthWrite: false });
@@ -403,6 +556,72 @@ const grid = new THREE.Group();
   scene.add(grid);
 }
 
+// Horizon ring + compass points for a surface observer. The ground itself is not drawn: at a
+// few metres above the surface it would only fill the lower half of the view.
+const HORIZON_R = 1e4;
+const horizonGroup = new THREE.Group();
+const horizonSprites: THREE.Sprite[] = [];
+{
+  const mat = new THREE.LineBasicMaterial({ color: 0x7fd4a8, transparent: true, opacity: 0.5, depthWrite: false });
+  const pts: THREE.Vector3[] = [];
+  for (let i = 0; i <= 256; i++) pts.push(new THREE.Vector3(Math.cos((i / 256) * 2 * Math.PI), 0, Math.sin((i / 256) * 2 * Math.PI)));
+  horizonGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat));
+  const seg: THREE.Vector3[] = [];
+  for (let i = 0; i < 24; i++) {
+    const a = (i / 24) * 2 * Math.PI, h = i % 6 === 0 ? 0.03 : 0.012;
+    seg.push(new THREE.Vector3(Math.sin(a), 0, -Math.cos(a)), new THREE.Vector3(Math.sin(a), h, -Math.cos(a)));
+  }
+  horizonGroup.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(seg), mat));
+  for (const [t, x, z] of [['N', 0, -1], ['E', 1, 0], ['S', 0, 1], ['W', -1, 0]] as [string, number, number][]) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d')!;
+    g.font = '600 44px system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.shadowColor = '#000';
+    g.shadowBlur = 6;
+    g.fillStyle = t === 'N' ? '#ff8f8f' : '#a6f0c0';
+    g.fillText(t, 32, 34);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
+    sp.position.set(x, 0.05, z);
+    horizonSprites.push(sp);
+    horizonGroup.add(sp);
+  }
+  horizonGroup.traverse((o) => (o.frustumCulled = false));
+  horizonGroup.visible = false;
+  scene.add(horizonGroup);
+}
+const horizonQ = new THREE.Quaternion();
+const horizonM = new THREE.Matrix4();
+/** local north (tangent towards the viewer's rotation pole) for a surface observer */
+function surfaceNorth(out: THREE.Vector3) {
+  bodyQuaternion(RT[rig.povViewer], curTime, horizonQ);
+  out.set(0, 1, 0).applyQuaternion(horizonQ);
+  const up = rig.povUp;
+  if (up) {
+    out.addScaledVector(up, -out.dot(up));
+    if (out.lengthSq() < 1e-10) out.set(0, 0, -1).addScaledVector(up, -up.z);
+  }
+  return out.normalize();
+}
+function updateHorizon(xr: boolean) {
+  const on = rig.mode === 'pov' && observer.surface && !!rig.povUp;
+  horizonGroup.visible = on;
+  if (!on) return;
+  const up = rig.povUp!.clone().normalize();
+  const north = surfaceNorth(new THREE.Vector3());
+  const east = new THREE.Vector3().crossVectors(north, up).normalize();
+  horizonM.makeBasis(east, up, north.negate());
+  horizonGroup.quaternion.setFromRotationMatrix(horizonM);
+  horizonGroup.position.set(0, 0, 0);
+  horizonGroup.scale.setScalar(HORIZON_R);
+  const s = xr ? 0.045 : 0.06 * Math.min(1, rig.fov / 60);
+  for (const sp of horizonSprites) sp.scale.set(s, s, 1);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Time state
 let simMs = Date.now();
@@ -410,10 +629,24 @@ let rate = 1; // sim seconds per real second
 let playing = true;
 let scrubbing = false;
 let liveNow = true; // tracking real time
-const RATES = [1, 60, 600, 3600, 6 * 3600, 86400, 7 * 86400, 30 * 86400, 365.25 * 86400, 10 * 365.25 * 86400, 100 * 365.25 * 86400];
-const RATE_LABELS = ['real-time', '1 min/s', '10 min/s', '1 hour/s', '6 hours/s', '1 day/s', '1 week/s', '1 month/s', '1 year/s', '10 years/s', '100 years/s'];
-const SIGNED = [...RATES.map((r) => -r).reverse(), ...RATES];
-let rateIdx = RATES.length; // index into SIGNED (real-time forward)
+const YEAR_S = 365.25 * 86400, MONTH_S = YEAR_S / 12;
+const MAX_RATE = 1000 * YEAR_S;
+const RATE_UNITS: [number, string, string][] = [
+  [YEAR_S, 'year', 'years'], [MONTH_S, 'month', 'months'], [7 * 86400, 'week', 'weeks'], [86400, 'day', 'days'],
+  [3600, 'hour', 'hours'], [60, 'min', 'min'], [1, 'sec', 'sec'],
+];
+/** Seconds in the unit chosen in the step-size dropdown (also the faster/slower increment). */
+function stepUnitSec() {
+  const u = ($('tStepUnit') as HTMLSelectElement).value;
+  return u === 'year' ? YEAR_S : u === 'month' ? MONTH_S : Number(u);
+}
+function fmtRate(r: number) {
+  const a = Math.abs(r);
+  if (a === 1) return 'real-time';
+  const [sec, one, many] = RATE_UNITS.find(([u]) => a >= u * 0.999) || RATE_UNITS[RATE_UNITS.length - 1];
+  const n = Math.round((a / sec) * 100) / 100;
+  return `${n} ${n === 1 ? one : many}/s`;
+}
 const MIN_MS = Date.UTC(-2999, 0, 1), MAX_MS = Date.UTC(4999, 11, 31);
 let curTime: A.AstroTime = astroTime(simMs);
 
@@ -421,7 +654,10 @@ let curTime: A.AstroTime = astroTime(simMs);
 // Ephemeris
 const horizons = new HorizonsProvider();
 
+const CORE = new Set(['sun', 'earth', 'moon']);
 function isEnabled(def: BodyDef): boolean {
+  if (def.id === 'moon') return settings.earthMoon;
+  if (!CORE.has(def.id) && def.parent === 'sun' && !settings.otherPlanets) return false;
   if (def.kind === 'dwarf') return settings.dwarfs;
   if (def.kind === 'moon') {
     if (!settings.moons) return false;
@@ -622,8 +858,13 @@ function select(id: string) {
 function focusBody(id: string) {
   if (!isEnabled(BODY_MAP[id])) {
     const def = BODY_MAP[id];
+    if (def.id === 'moon') settings.earthMoon = true;
+    else if (!CORE.has(def.id)) {
+      const top = def.kind === 'moon' ? BODY_MAP[def.parent!] : def;
+      if (top.parent === 'sun') settings.otherPlanets = true;
+    }
     if (def.kind === 'dwarf') settings.dwarfs = true;
-    if (def.kind === 'moon') { settings.moons = true; if (def.minor) settings.minorMoons = true; if (BODY_MAP[def.parent!].kind === 'dwarf') settings.dwarfs = true; }
+    if (def.kind === 'moon' && def.id !== 'moon') { settings.moons = true; if (def.minor) settings.minorMoons = true; if (BODY_MAP[def.parent!].kind === 'dwarf') settings.dwarfs = true; }
     saveSettings();
     buildSettings();
     computePositions(curTime);
@@ -633,6 +874,7 @@ function focusBody(id: string) {
     if (id === rig.povViewer) return;
     rig.lookTarget = id;
     ($('povTarget') as HTMLSelectElement).value = id;
+    if (vr.presenting) vr.face(RT[id].disp.clone().sub(rig.pos));
     return;
   }
   rig.flyTo(id);
@@ -669,17 +911,27 @@ canvas.addEventListener('pointermove', (e) => {
     moved = true;
     return;
   }
-  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  let dx = e.clientX - lastX, dy = e.clientY - lastY;
+  // axis lock: hold X or Ctrl = horizontal only, Y or Alt = vertical only
+  if (e.ctrlKey || rig.keys.has('KeyX')) dy = 0;
+  else if (e.altKey || rig.keys.has('KeyY')) dx = 0;
+  dragLockHint(dx === 0 && dy !== 0 ? 'v' : dy === 0 && dx !== 0 && (e.ctrlKey || rig.keys.has('KeyX')) ? 'h' : '');
   lastX = e.clientX;
   lastY = e.clientY;
   if (Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY) > 4) moved = true;
   if (dragBtn === 2) rig.panBy(dx, dy, window.innerHeight);
   else rig.rotate(dx, dy);
 });
+function dragLockHint(m: '' | 'h' | 'v') {
+  const el = $('dragLock');
+  el.textContent = m === 'h' ? '⟷ horizontal only' : m === 'v' ? '↕ vertical only' : '';
+  el.classList.toggle('show', !!m);
+}
 const endDrag = (e: PointerEvent) => {
   pointers.delete(e.pointerId);
   if (pointers.size > 0) return;
   dragging = false;
+  dragLockHint('');
   if (!moved && e.button === 0) {
     const id = pick(e.clientX, e.clientY);
     if (id) select(id);
@@ -738,6 +990,17 @@ window.addEventListener('keydown', (e) => {
     case 'KeyL': toggleSetting('labels'); break;
     case 'KeyO': toggleSetting('orbits'); break;
     case 'KeyT': settings.scale = settings.scale === 'true' ? 'enhanced' : 'true'; onScaleChange(); toast(settings.scale === 'true' ? 'True scale (1:1)' : `Enhanced scale (bodies ×${settings.magnify})`); break;
+    case 'KeyK': {
+      const on = !(settings.nakshatras && settings.rashiFigures && settings.hinduStars);
+      settings.nakshatras = settings.rashiFigures = settings.hinduStars = on;
+      saveSettings();
+      buildSettings();
+      if (on) updateZodiac(curTime.tt);
+      toast(`Nakshatras, Rashi figures & Hindu stars ${on ? 'on' : 'off'}`);
+      break;
+    }
+    case 'KeyV': resetView(); break;
+    case 'KeyU': topView(); break;
     case 'KeyJ': $('jyotish').classList.toggle('hidden'); break;
     case 'KeyH': $('help').classList.toggle('hidden'); break;
     case 'Escape':
@@ -788,6 +1051,7 @@ rig.onModeChange = (m) => {
     ($('povViewer') as HTMLSelectElement).value = rig.povViewer;
     ($('povTarget') as HTMLSelectElement).value = rig.lookTarget || '';
   }
+  vr.reframe(m === 'pov' ? rig.lookTarget : m === 'orbit' ? rig.focusId : null);
   scheduleHash();
 };
 document.querySelectorAll('#modeSeg button').forEach((b) =>
@@ -922,7 +1186,9 @@ function buildSettings() {
     <div class="row"><label>Body magnification ×<span id="magVal">${s.magnify}</span></label><input type="range" data-k="magnify" min="2" max="300" step="1" value="${s.magnify}" ${s.scale === 'true' ? 'disabled' : ''}></div>
     <div class="note">Enhanced mode enlarges each planet together with its moon system (true proportions within a system, true planet distances). Sun is enlarged less.</div>
     <h3>Bodies</h3>
-    ${chk('moons', 'Major moons')}
+    ${chk('earthMoon', "Earth's Moon (Chandra)")}
+    ${chk('otherPlanets', 'Other planets', 'Off = only the Sun, Earth and Moon (stars, constellations & sky overlays stay)')}
+    ${chk('moons', 'Major moons of other planets')}
     ${chk('minorMoons', 'Minor moons (Amalthea, Hyperion, Phoebe, Proteus, Nereid)')}
     ${chk('dwarfs', 'Dwarf planets (Pluto, Ceres, Haumea, Makemake, Eris)')}
     <h3>Display</h3>
@@ -932,7 +1198,11 @@ function buildSettings() {
     ${chk('hindu', 'Hindu (Sanskrit) names as secondary labels')}
     ${chk('devanagari', 'Show Devanagari script (देवनागरी)')}
     ${chk('rahuKetu', 'Rahu & Ketu (lunar nodes)')}
+    ${chk('earthAxes', "Earth's rotation axis, equator & ecliptic (main) axis")}
     ${chk('zodiac', 'Sidereal zodiac (Rashi) on the sky')}
+    ${chk('nakshatras', 'Nakshatra asterisms (all 27) & divisions (K)')}
+    ${chk('rashiFigures', 'Rashi constellation figures')}
+    ${chk('hinduStars', 'Hindu stars (Dhruva, Saptarishi, Agastya…)')}
     ${chk('stars', 'Stars (5,000 brightest, real positions)')}
     ${chk('milkyway', 'Milky Way background')}
     ${chk('constellations', 'Constellation lines')}
@@ -965,13 +1235,15 @@ $('settings').addEventListener('input', (e) => {
   if (k === 'quality') setPixelRatio();
   if (k === 'turntable') rig.turntable = settings.turntable;
   if (k === 'ephem') toast(settings.ephem === 'horizons' ? 'Streaming ephemeris from NASA JPL Horizons…' : 'Analytic ephemeris');
-  if (['moons', 'minorMoons', 'dwarfs', 'hindu', 'devanagari'].includes(k)) {
+  if (['moons', 'earthMoon', 'otherPlanets', 'minorMoons', 'dwarfs', 'hindu', 'devanagari'].includes(k)) {
+    if (['moons', 'earthMoon', 'otherPlanets', 'minorMoons', 'dwarfs'].includes(k)) { computePositions(curTime); invalidateOrbits(); }
     buildTree();
     fillBodySelect($('povViewer') as HTMLSelectElement, false);
     fillBodySelect($('povTarget') as HTMLSelectElement, true);
     ($('povViewer') as HTMLSelectElement).value = rig.povViewer;
     ($('povTarget') as HTMLSelectElement).value = rig.lookTarget || '';
     updateLabelsText();
+    updateSkyLabelText();
     updateInfo(true);
   }
 });
@@ -982,6 +1254,7 @@ $('settings').addEventListener('click', (e) => {
     buildSettings();
     onScaleChange();
     updateLabelsText();
+    updateSkyLabelText();
     buildTree();
     setPixelRatio();
   }
@@ -1026,21 +1299,22 @@ function togglePlay() {
   updateTimeUI();
 }
 function changeRate(d: number) {
-  rateIdx = Math.min(Math.max(rateIdx + d, 0), SIGNED.length - 1);
-  rate = SIGNED[rateIdx];
+  // step the rate in multiples of the step-size dropdown unit (passing through real-time when crossing zero)
+  const u = stepUnitSec();
+  let n = Math.round(rate / u) + d;
+  if (n === 0) rate = Math.sign(rate) || 1;
+  else rate = Math.max(-MAX_RATE, Math.min(MAX_RATE, n * u));
   liveNow = false;
   if (!playing) playing = true;
   updateTimeUI();
 }
 function reverse() {
-  rateIdx = SIGNED.length - 1 - rateIdx;
-  rate = SIGNED[rateIdx];
+  rate = -rate;
   liveNow = false;
   updateTimeUI();
 }
 function goNow() {
   simMs = Date.now();
-  rateIdx = RATES.length;
   rate = 1;
   playing = true;
   liveNow = true;
@@ -1070,58 +1344,83 @@ function setTime(ms: number) {
 $('tPlay').addEventListener('click', togglePlay);
 $('tFaster').addEventListener('click', () => changeRate(1));
 $('tSlower').addEventListener('click', () => changeRate(-1));
+$('tStepUnit').addEventListener('change', () => {
+  // while fast-forwarding, switch the speed to one unit of the newly chosen step size per second
+  if (playing && Math.abs(rate) > 1) { rate = Math.sign(rate) * stepUnitSec(); liveNow = false; updateTimeUI(); }
+  ($('tStepUnit') as HTMLSelectElement).blur();
+});
 $('tStepBack').addEventListener('click', () => step(-1));
 $('tStepFwd').addEventListener('click', () => step(1));
 $('tNow').addEventListener('click', goNow);
 
+// ---- time zones ----
+const TZONES: [number, string][] = [
+  [-720, 'Baker Is. (AoE)'], [-660, 'Samoa (SST), Niue'], [-600, 'Hawaii (HST)'], [-570, 'Marquesas'], [-540, 'Alaska (AKST)'],
+  [-480, 'Pacific (PST)'], [-420, 'Mountain (MST), PDT'], [-360, 'Central (CST), MDT'], [-300, 'Eastern (EST), CDT'],
+  [-240, 'Atlantic (AST), EDT'], [-210, 'Newfoundland (NST)'], [-180, 'Brazil, Argentina'], [-120, 'South Georgia'],
+  [-60, 'Azores, Cape Verde'], [0, 'UTC / GMT, London'], [60, 'Central Europe (CET), W. Africa'], [120, 'Eastern Europe (EET), S. Africa'],
+  [180, 'Moscow (MSK), Arabia, E. Africa'], [210, 'Iran (IRST)'], [240, 'Gulf (GST), Mauritius'], [270, 'Afghanistan'],
+  [300, 'Pakistan (PKT)'], [330, 'India (IST), Sri Lanka'], [345, 'Nepal (NPT)'], [360, 'Bangladesh (BST)'], [390, 'Myanmar'],
+  [420, 'Indochina (ICT), Jakarta'], [480, 'China (CST), Singapore, Perth'], [525, 'Eucla'], [540, 'Japan (JST), Korea'],
+  [570, 'Adelaide, Darwin (ACST)'], [600, 'Sydney (AEST), Guam'], [630, 'Lord Howe'], [660, 'Solomon Is.'],
+  [720, 'New Zealand (NZST), Fiji'], [765, 'Chatham'], [780, 'Tonga, Samoa (WST)'], [840, 'Line Islands (LINT)'],
+];
+const fmtOff = (m: number) => `UTC${m >= 0 ? '+' : '−'}${String(Math.floor(Math.abs(m) / 60)).padStart(2, '0')}:${String(Math.abs(m) % 60).padStart(2, '0')}`;
+let tzSel: string = localStorage.getItem('ss3d.tz') || 'local'; // 'local' or offset in minutes
+/** Offset of the selected zone from UTC in minutes, at instant ms */
+const zoneOffset = (ms: number) => (tzSel === 'local' ? -new Date(ms).getTimezoneOffset() : Number(tzSel));
+const zoneName = (ms: number) => (tzSel === 'local' ? `Local ${fmtOff(zoneOffset(ms))}` : fmtOff(Number(tzSel)));
+{
+  const sel = $('tZoneSel') as HTMLSelectElement;
+  const tzl = -new Date().getTimezoneOffset();
+  sel.innerHTML = `<option value="local">Local (${fmtOff(tzl)}${Intl.DateTimeFormat().resolvedOptions().timeZone ? ' · ' + Intl.DateTimeFormat().resolvedOptions().timeZone : ''})</option>` +
+    TZONES.map(([m, n]) => `<option value="${m}">${fmtOff(m)} — ${n}</option>`).join('');
+  if (![...sel.options].some((o) => o.value === tzSel)) tzSel = 'local';
+  sel.value = tzSel;
+  sel.addEventListener('change', () => {
+    tzSel = sel.value;
+    localStorage.setItem('ss3d.tz', tzSel);
+    lastDateStr = '';
+    sel.blur();
+  });
+}
+
 const pad = (n: number, w = 2) => String(Math.abs(n)).padStart(w, '0');
-function fmtDate(ms: number, utc: boolean) {
-  const d = new Date(ms);
-  const y = utc ? d.getUTCFullYear() : d.getFullYear();
-  const mo = utc ? d.getUTCMonth() : d.getMonth();
-  const da = utc ? d.getUTCDate() : d.getDate();
-  const h = utc ? d.getUTCHours() : d.getHours();
-  const mi = utc ? d.getUTCMinutes() : d.getMinutes();
-  const s = utc ? d.getUTCSeconds() : d.getSeconds();
-  const wd = utc ? d.getUTCDay() : d.getDay();
-  const mons = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fmtYear = (y: number) => (y <= 0 ? `${-y + 1} BCE` : y < 1000 ? pad(y, 4) : String(y));
+/** Format ms as wall-clock time in a zone `off` minutes from UTC (default: the selected zone). */
+function fmtDate(ms: number, off = zoneOffset(ms)) {
+  const d = new Date(ms + off * 60000);
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const ys = y < 0 ? `${-y + 1} BCE` : y < 1000 ? pad(y, 4) : String(y);
-  return `${days[wd]} ${pad(da)} ${mons[mo]} ${ys}  ${pad(h)}:${pad(mi)}:${pad(s)}`;
+  return `${days[d.getUTCDay()]} ${pad(d.getUTCDate())} ${MONS[d.getUTCMonth()]} ${fmtYear(d.getUTCFullYear())}  ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 }
 function updateTimeUI() {
   $('tPlay').innerHTML = playing
     ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>'
     : '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M7 5v14l12-7z"/></svg>';
-  const r = RATE_LABELS[RATES.indexOf(Math.abs(rate))];
+  const r = fmtRate(rate);
   $('tRate').textContent = !playing ? 'paused' : (rate < 0 ? '◀ ' : '') + r + (liveNow ? ' (live)' : '');
   $('tNow').classList.toggle('active', liveNow);
 }
 let lastDateStr = '';
 function updateDateText() {
-  const s = fmtDate(simMs, false);
+  const s = fmtDate(simMs) + tzSel;
   if (s !== lastDateStr) {
     lastDateStr = s;
-    $('tDate').textContent = s;
-    const tz = -new Date(simMs).getTimezoneOffset();
-    $('tDateUtc').textContent = `${fmtDate(simMs, true)} UTC · local UTC${tz >= 0 ? '+' : '−'}${pad(Math.floor(Math.abs(tz) / 60))}:${pad(Math.abs(tz) % 60)} · JD ${(simMs / 86400000 + 2440587.5).toFixed(4)}`;
+    $('tDate').textContent = `${fmtDate(simMs)}  ${zoneName(simMs)}`;
+    $('tDateUtc').textContent = `${fmtDate(simMs, 0)} UTC · JD ${(simMs / 86400000 + 2440587.5).toFixed(4)}`;
   }
 }
-function toInputValue(ms: number, utc: boolean) {
-  const d = new Date(ms);
-  if (utc) return d.toISOString().slice(0, 19);
-  const o = new Date(ms - d.getTimezoneOffset() * 60000);
-  return o.toISOString().slice(0, 19);
+/** datetime-local value for ms in the selected zone */
+function toInputValue(ms: number) {
+  return new Date(ms + zoneOffset(ms) * 60000).toISOString().slice(0, 19);
 }
 $('tDate').addEventListener('click', () => {
   $('tEdit').classList.remove('hidden');
   $('tDate').classList.add('hidden');
-  const utc = ($('tZone') as HTMLSelectElement).value === 'utc';
-  ($('tInput') as HTMLInputElement).value = toInputValue(simMs, utc);
+  ($('tInput') as HTMLInputElement).value = toInputValue(simMs);
+  $('tEditZone').textContent = zoneName(simMs);
   ($('tInput') as HTMLInputElement).focus();
-});
-$('tZone').addEventListener('change', () => {
-  ($('tInput') as HTMLInputElement).value = toInputValue(simMs, ($('tZone') as HTMLSelectElement).value === 'utc');
 });
 function closeEdit() {
   $('tEdit').classList.add('hidden');
@@ -1130,59 +1429,164 @@ function closeEdit() {
 function applyEdit() {
   const v = ($('tInput') as HTMLInputElement).value;
   if (!v) return closeEdit();
-  const utc = ($('tZone') as HTMLSelectElement).value === 'utc';
-  const ms = utc ? Date.parse(v + 'Z') : new Date(v).getTime();
-  if (isNaN(ms)) { toast('Invalid date'); return; }
+  const wall = Date.parse(v + 'Z'); // wall-clock as if UTC
+  if (isNaN(wall)) { toast('Invalid date'); return; }
+  // subtract the zone offset (for local time, re-evaluate the offset at the target instant for DST)
+  let ms = wall - zoneOffset(wall) * 60000;
+  ms = wall - zoneOffset(ms) * 60000;
   liveNow = false;
   playing = false;
   setTime(ms);
   invalidateOrbits();
   closeEdit();
-  toast('Jumped to ' + fmtDate(ms, utc) + (utc ? ' UTC' : ''));
+  toast('Jumped to ' + fmtDate(ms) + ' ' + zoneName(ms));
 }
 $('tGo').addEventListener('click', applyEdit);
 $('tCancel').addEventListener('click', closeEdit);
 $('tInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyEdit(); if (e.key === 'Escape') closeEdit(); });
 
-// scrubber
-let scrubAnchor = 0, wasPlaying = false;
-const scrub = $('tScrub') as HTMLInputElement;
-function scrubOffsetMs() {
-  const v = Number(scrub.value) / 1000;
-  const range = Number(($('tRange') as HTMLSelectElement).value) * 1000;
-  return Math.sign(v) * v * v * range;
+// ---- timeline tape: drag to move through time, click to jump, wheel to zoom ----
+const tape = $('tTape') as HTMLCanvasElement;
+const tapeCtx = tape.getContext('2d')!;
+const spanSel = $('tSpan') as HTMLSelectElement;
+let tapeSpan = Number(localStorage.getItem('ss3d.span')) || Number(spanSel.value); // ms across the full width
+const SPAN_MIN = 10 * 60000, SPAN_MAX = 31557600000 * 2000;
+function setSpan(ms: number) {
+  tapeSpan = Math.min(Math.max(ms, SPAN_MIN), SPAN_MAX);
+  localStorage.setItem('ss3d.span', String(tapeSpan));
+  // reflect the nearest preset in the dropdown
+  let best = spanSel.options[0];
+  for (const o of spanSel.options) if (Math.abs(Math.log(Number(o.value) / tapeSpan)) < Math.abs(Math.log(Number(best.value) / tapeSpan))) best = o;
+  spanSel.value = best.value;
 }
-function fmtOffset(ms: number) {
-  const s = Math.abs(ms) / 1000;
-  const sign = ms < 0 ? '−' : '+';
-  if (s < 3600) return `${sign}${(s / 60).toFixed(0)} min`;
-  if (s < 86400 * 2) return `${sign}${(s / 3600).toFixed(1)} h`;
-  if (s < 86400 * 365.25 * 2) return `${sign}${(s / 86400).toFixed(1)} days`;
-  return `${sign}${(s / 86400 / 365.25).toFixed(2)} yr`;
+setSpan(tapeSpan);
+spanSel.addEventListener('change', () => { setSpan(Number(spanSel.value)); spanSel.blur(); });
+
+const MIN_MS1 = 60000, H_MS = 3600000, D_MS = 86400000;
+// tick steps: [size, kind] — kind 'ms' for fixed lengths, 'mo' months, 'y' years
+const TICKS: [number, 'ms' | 'mo' | 'y'][] = [
+  [MIN_MS1, 'ms'], [5 * MIN_MS1, 'ms'], [15 * MIN_MS1, 'ms'], [30 * MIN_MS1, 'ms'], [H_MS, 'ms'], [3 * H_MS, 'ms'], [6 * H_MS, 'ms'],
+  [12 * H_MS, 'ms'], [D_MS, 'ms'], [2 * D_MS, 'ms'], [7 * D_MS, 'ms'], [1, 'mo'], [3, 'mo'], [1, 'y'], [2, 'y'], [5, 'y'], [10, 'y'],
+  [25, 'y'], [50, 'y'], [100, 'y'], [250, 'y'], [500, 'y'], [1000, 'y'],
+];
+const approxMs = ([n, k]: [number, string]) => (k === 'ms' ? n : k === 'mo' ? n * 2629800000 : n * 31557600000);
+function tickLabel(wallMs: number, k: string, n: number) {
+  const d = new Date(wallMs);
+  if (k === 'y') return fmtYear(d.getUTCFullYear());
+  if (k === 'mo') return d.getUTCMonth() === 0 ? fmtYear(d.getUTCFullYear()) : MONS[d.getUTCMonth()];
+  if (n >= D_MS) return d.getUTCDate() === 1 ? `${MONS[d.getUTCMonth()]} ${d.getUTCFullYear()}` : `${d.getUTCDate()} ${MONS[d.getUTCMonth()]}`;
+  if (d.getUTCHours() === 0 && d.getUTCMinutes() === 0) return `${d.getUTCDate()} ${MONS[d.getUTCMonth()]}`;
+  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
-scrub.addEventListener('pointerdown', () => {
-  scrubbing = true;
-  scrubAnchor = simMs;
+function drawTape() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = tape.clientWidth, h = tape.clientHeight;
+  if (!w) return;
+  if (tape.width !== Math.round(w * dpr) || tape.height !== Math.round(h * dpr)) { tape.width = Math.round(w * dpr); tape.height = Math.round(h * dpr); }
+  const g = tapeCtx;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const off = zoneOffset(simMs) * 60000;
+  const c = simMs + off; // wall-clock (zone) time at centre, as UTC-epoch ms
+  const pxPerMs = w / tapeSpan;
+  const x0 = c - tapeSpan / 2, x1 = c + tapeSpan / 2;
+  const X = (t: number) => (t - x0) * pxPerMs;
+  // choose steps: minor ticks ≥ 8px apart, labelled ticks ≥ 70px apart
+  const minor = TICKS.find((t) => approxMs(t) * pxPerMs >= 8) || TICKS[TICKS.length - 1];
+  const major = TICKS.find((t) => approxMs(t) * pxPerMs >= 70) || TICKS[TICKS.length - 1];
+  const each = ([n, k]: [number, string], fn: (t: number) => void) => {
+    if (k === 'ms') {
+      for (let t = Math.floor(x0 / n) * n; t <= x1; t += n) fn(t);
+    } else {
+      const d = new Date(x0);
+      let y = d.getUTCFullYear(), m = k === 'mo' ? Math.floor(d.getUTCMonth() / n) * n : 0;
+      if (k === 'y') y = Math.floor(y / n) * n;
+      for (let i = 0; i < 400; i++) {
+        const dt = new Date(0);
+        dt.setUTCFullYear(y, m, 1);
+        const t = dt.getTime();
+        if (t > x1) break;
+        fn(t);
+        if (k === 'mo') { m += n; if (m >= 12) { m -= 12; y++; } } else y += n;
+      }
+    }
+  };
+  g.strokeStyle = 'rgba(160,180,210,0.35)';
+  g.lineWidth = 1;
+  g.beginPath();
+  each(minor, (t) => { const x = Math.round(X(t)) + 0.5; g.moveTo(x, h - 7); g.lineTo(x, h); });
+  g.stroke();
+  g.strokeStyle = 'rgba(200,215,240,0.7)';
+  g.fillStyle = '#c8d4ea';
+  g.font = '11px system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.beginPath();
+  each(major, (t) => {
+    const x = Math.round(X(t)) + 0.5;
+    g.moveTo(x, h - 14); g.lineTo(x, h);
+    g.fillText(tickLabel(t, major[1], major[0]), x, h - 18);
+  });
+  g.stroke();
+  // real "now"
+  const nx = X(Date.now() + zoneOffset(Date.now()) * 60000);
+  if (nx >= 0 && nx <= w) {
+    g.fillStyle = '#5fd38a';
+    g.fillRect(Math.round(nx) - 1, 0, 2, h);
+    g.font = '10px system-ui, sans-serif';
+    g.fillText('now', nx, 9);
+  }
+  // centre needle
+  g.fillStyle = '#ffc857';
+  g.fillRect(Math.round(w / 2) - 1, 0, 2, h);
+  g.beginPath();
+  g.moveTo(w / 2 - 6, 0); g.lineTo(w / 2 + 6, 0); g.lineTo(w / 2, 7); g.closePath();
+  g.fill();
+  // edges fade
+  const fade = (xa: number, xb: number) => {
+    const gr = g.createLinearGradient(xa, 0, xb, 0);
+    gr.addColorStop(0, 'rgba(14,20,34,0.9)'); gr.addColorStop(1, 'rgba(14,20,34,0)');
+    g.fillStyle = gr; g.fillRect(Math.min(xa, xb), 0, Math.abs(xb - xa), h);
+  };
+  fade(0, 24); fade(w, w - 24);
+}
+let tapeDrag: { x: number; t0: number; moved: boolean; id: number } | null = null, wasPlaying = false;
+tape.addEventListener('pointerdown', (e) => {
+  tape.setPointerCapture(e.pointerId);
+  tapeDrag = { x: e.clientX, t0: simMs, moved: false, id: e.pointerId };
   wasPlaying = playing;
-  liveNow = false;
+  tape.classList.add('drag');
 });
-scrub.addEventListener('input', () => {
-  if (!scrubbing) { scrubbing = true; scrubAnchor = simMs; wasPlaying = playing; liveNow = false; }
-  const off = scrubOffsetMs();
-  setTime(scrubAnchor + off);
-  $('tScrubVal').textContent = fmtOffset(off);
+tape.addEventListener('pointermove', (e) => {
+  if (!tapeDrag || e.pointerId !== tapeDrag.id) return;
+  const dx = e.clientX - tapeDrag.x;
+  if (!tapeDrag.moved && Math.abs(dx) < 3) return;
+  if (!tapeDrag.moved) { tapeDrag.moved = true; scrubbing = true; liveNow = false; playing = false; }
+  // dragging the tape to the left moves forward in time (like a map)
+  setTime(tapeDrag.t0 - (dx / tape.clientWidth) * tapeSpan);
 });
-const endScrub = () => {
-  if (!scrubbing) return;
-  scrubbing = false;
-  scrub.value = '0';
-  $('tScrubVal').textContent = '';
-  playing = wasPlaying;
-  updateTimeUI();
+const endTape = (e: PointerEvent) => {
+  if (!tapeDrag || e.pointerId !== tapeDrag.id) return;
+  if (!tapeDrag.moved) {
+    // click: jump to the clicked moment
+    const r = tape.getBoundingClientRect();
+    const t = simMs + ((e.clientX - r.left) / r.width - 0.5) * tapeSpan;
+    liveNow = false;
+    setTime(t);
+    invalidateOrbits();
+  } else {
+    scrubbing = false;
+    playing = wasPlaying;
+    updateTimeUI();
+  }
+  tapeDrag = null;
+  tape.classList.remove('drag');
 };
-scrub.addEventListener('pointerup', endScrub);
-scrub.addEventListener('change', endScrub);
-scrub.addEventListener('keyup', endScrub);
+tape.addEventListener('pointerup', endTape);
+tape.addEventListener('pointercancel', endTape);
+tape.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  setSpan(tapeSpan * Math.pow(1.25, Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY) / 100, 3)));
+}, { passive: false });
 
 // ------------------------------------------------------------------------------------------------
 // Info panel
@@ -1194,6 +1598,7 @@ function eclLonLat(v: V3) {
   const r = Math.hypot(v[0], v[1], v[2]);
   return { lon: norm360(Math.atan2(v[1], v[0]) / DEG), lat: Math.asin(v[2] / r) / DEG, r };
 }
+let lastInfo: VRInfo | null = null;
 function updateInfo(force = false) {
   const el = $('info');
   if (el.classList.contains('hidden') && !force) return;
@@ -1244,6 +1649,10 @@ function updateInfo(force = false) {
     ? `<div class="sub">${def.hindu}${def.hinduDeva ? ' · ' + def.hinduDeva : ''}${def.hinduNote ? ` <span style="color:var(--dim);font-size:11px">(${def.hinduNote})</span>` : ''}</div>`
     : '';
   const kind = def.kind === 'star' ? 'Star' : def.kind === 'planet' ? 'Planet' : def.kind === 'dwarf' ? 'Dwarf planet' : `Moon of ${parent?.name}`;
+  lastInfo = {
+    title: def.name, kind, color: def.color, rows,
+    sub: settings.hindu && def.hindu ? `${def.hindu}${def.hinduDeva && settings.devanagari ? ' · ' + def.hinduDeva : ''}` : '',
+  };
   el.innerHTML = `
     <h2><span class="dot" style="width:12px;height:12px;border-radius:50%;background:${def.color};display:inline-block"></span>${def.name}<button class="x" data-close="info">✕</button></h2>
     ${settings.hindu ? hn : ''}
@@ -1256,15 +1665,16 @@ function updateInfo(force = false) {
     <table>${rows.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join('')}</table>
     ${def.facts ? `<div class="facts">${def.facts}</div>` : ''}`;
 }
+function viewFrom(id: string) {
+  rig.povViewer = id;
+  if (!rig.lookTarget || rig.lookTarget === id) rig.lookTarget = id === 'sun' ? 'earth' : RT[id].def.parent || 'earth';
+  if (rig.mode !== 'pov') { rig.fov = 60; rig.setMode('pov'); } else rig.onModeChange('pov');
+}
 $('info').addEventListener('click', (e) => {
   const act = (e.target as HTMLElement).dataset.act;
   if (!act) return;
   if (act === 'focus') { if (rig.mode === 'pov') setMode('orbit'); focusBody(selected); }
-  if (act === 'pov') {
-    rig.povViewer = selected;
-    if (!rig.lookTarget || rig.lookTarget === selected) rig.lookTarget = selected === 'sun' ? 'earth' : RT[selected].def.parent || 'earth';
-    if (rig.mode !== 'pov') { rig.fov = 60; rig.setMode('pov'); } else rig.onModeChange('pov');
-  }
+  if (act === 'pov') viewFrom(selected);
   if (act === 'look') {
     rig.povViewer = 'earth';
     rig.lookTarget = selected === 'earth' ? 'sun' : selected;
@@ -1369,7 +1779,6 @@ let fpsAcc = 0, fpsN = 0, slowT = 0;
 const sunRT = RT.sun;
 
 function frame(now: number) {
-  requestAnimationFrame(frame);
   const cpu0 = performance.now();
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -1386,25 +1795,33 @@ function frame(now: number) {
   computePositions(curTime);
   prof.pos = prof.pos * 0.95 + (performance.now() - pA) * 0.05;
   updateObserver();
+  vr.input(dt);
   rig.update(dt);
 
+  const xr = vr.presenting;
   const camPos = rig.pos;
-  camera.quaternion.copy(rig.quat);
-  if (camera.fov !== rig.fov) {
-    camera.fov = skyCam.fov = rig.fov;
+  if (xr) {
+    vr.pose(dt); // level horizon + head pose; the headset owns the projection
+  } else {
+    camera.position.set(0, 0, 0);
+    camera.quaternion.copy(rig.quat);
+    if (camera.fov !== rig.fov) {
+      camera.fov = skyCam.fov = rig.fov;
+      skyCam.updateProjectionMatrix();
+    }
+    // near plane adapts to the distance of the nearest surface for depth precision
+    const nearSurf = rig.mode === 'pov' ? (observer.surface ? 0.05 : RT[rig.povViewer].dispRadius * 0.5) : 1e-3;
+    camera.near = Math.min(Math.max(nearSurf * 0.1, 1e-4), 1e3);
     camera.updateProjectionMatrix();
-    skyCam.updateProjectionMatrix();
+    camera.updateMatrixWorld();
   }
-  // near plane adapts to the distance of the nearest surface for depth precision
-  const nearSurf = rig.mode === 'pov' ? (observer.surface ? 0.05 : RT[rig.povViewer].dispRadius * 0.5) : 1e-3;
-  camera.near = Math.min(Math.max(nearSurf * 0.1, 1e-4), 1e3);
-  camera.updateProjectionMatrix();
-  camera.updateMatrixWorld();
   skyCam.quaternion.copy(rig.quat);
   skyCam.updateMatrixWorld();
 
-  const H = window.innerHeight, W = window.innerWidth;
-  const pxPerRad = H / 2 / Math.tan((rig.fov * DEG) / 2);
+  let H = window.innerHeight, W = window.innerWidth;
+  let pxPerRad = H / 2 / Math.tan((rig.fov * DEG) / 2);
+  if (xr) ({ W, H, pxPerRad } = vr.viewport());
+  updateHorizon(xr);
   shared.sunPos.value.copy(sunRT.disp).sub(camPos);
   shared.sunRadius.value = sunRT.def.radius; // true solar radius => physically correct umbra/penumbra
   shared.ambient.value = settings.ambient;
@@ -1412,7 +1829,9 @@ function frame(now: number) {
   // bodies
   for (const rt of rts) {
     const def = rt.def;
-    const vis = rt.enabled && !(rig.mode === 'pov' && rig.povViewer === def.id && !observer.surface);
+    // the viewer body is never drawn in View-from mode: from its centre it would enclose the camera,
+    // and from the surface the nearby ground would only block the lower half of the sky
+    const vis = rt.enabled && !(rig.mode === 'pov' && rig.povViewer === def.id);
     rt.group.visible = vis;
     if (!rt.enabled) { rt.screen.vis = false; continue; }
     rt.group.position.copy(rt.disp).sub(camPos);
@@ -1493,6 +1912,7 @@ function frame(now: number) {
     if (show && def.kind === 'dwarf' && def.id !== selected) {
       show = Math.hypot(rt.screen.x - sunRT.screen.x, rt.screen.y - sunRT.screen.y) > 30;
     }
+    if (xr) vr.label(def.id, show, rt.group.position, rt.dispRadius / Math.max(rt.group.position.length(), 1e-6), selected === def.id);
     if (show) {
       const off = Math.max(rt.screen.pr, 5) + 5;
       rt.label.style.transform = `translate(${(rt.screen.x + off).toFixed(1)}px, ${(rt.screen.y - 8 - (settings.hindu && def.hindu ? 6 : 0)).toFixed(1)}px)`;
@@ -1546,17 +1966,32 @@ function frame(now: number) {
   grid.visible = settings.grid;
   grid.position.copy(sunRT.disp).sub(camPos);
 
+  // Earth axes (only worth drawing when the Earth is at least a few pixels across)
+  const E = RT.earth;
+  const showAxes = settings.earthAxes && E.enabled && E.screen.pr > 6 && !(rig.mode === 'pov' && rig.povViewer === 'earth');
+  earthAxes.visible = showAxes;
+  if (showAxes) {
+    earthAxes.position.copy(E.disp).sub(camPos);
+    earthAxes.scale.setScalar(E.dispRadius);
+    bodyQuaternion(E, curTime, earthSpinAxes.quaternion);
+    placeAxisLabel(axisLabels.spin, tmpV.set(0, 2.05, 0).applyQuaternion(earthSpinAxes.quaternion).multiplyScalar(E.dispRadius).add(E.disp), camPos, W, H);
+    placeAxisLabel(axisLabels.main, tmpV.set(0, 1.6, 0).multiplyScalar(E.dispRadius).add(E.disp), camPos, W, H);
+  }
+  if (!showAxes || !settings.labels) { axisLabels.spin.style.display = 'none'; axisLabels.main.style.display = 'none'; }
+
   // sky
   if (starPoints) starPoints.visible = settings.stars;
   if (constLines) constLines.visible = settings.constellations;
   milkyWay.visible = settings.milkyway;
   zodiacGroup.visible = settings.zodiac;
-  starMat.uniforms.fovScale.value = Math.max(1, 50 / rig.fov);
-  // dim the sky when the Sun is in view & close (glare)
-  for (let i = 0; i < 12; i++) {
-    const sl = skyLabels[i];
+  nakshatraGroup.visible = settings.nakshatras;
+  rashiFigGroup.visible = settings.rashiFigures;
+  hinduStarGroup.visible = settings.hinduStars;
+  starMat.uniforms.fovScale.value = xr ? 1 : Math.max(1, 50 / rig.fov);
+  const skyOn: Record<SkyKind, boolean> = { rashi: settings.zodiac, nak: settings.nakshatras, rfig: settings.rashiFigures, star: settings.hinduStars };
+  for (const sl of skyLabels) {
     let showL = false;
-    if (settings.zodiac) {
+    if (skyOn[sl.kind]) {
       projV.copy(sl.dir).applyMatrix4(skyCam.matrixWorldInverse);
       if (projV.z < 0) {
         projV.applyMatrix4(skyCam.projectionMatrix);
@@ -1570,19 +2005,21 @@ function frame(now: number) {
     sl.el.style.display = showL ? '' : 'none';
   }
 
+  vr.endFrame(dt);
   renderer.clear();
-  renderer.render(skyScene, skyCam);
+  renderer.render(skyScene, xr ? camera : skyCam);
   renderer.clearDepth();
   renderer.render(scene, camera);
 
   // throttled UI
   slowT += dt;
   updateDateText();
+  drawTape();
   if (slowT > 0.25) {
     slowT = 0;
-    updateInfo();
+    updateInfo(xr);
     updateJyotish();
-    if (settings.zodiac) updateZodiac(curTime.tt);
+    if (settings.zodiac || settings.nakshatras) updateZodiac(curTime.tt);
     updateSourceChip();
     if (rig.mode === 'pov' && document.activeElement !== $('povFov')) ($('povFov') as HTMLInputElement).value = String(Math.log10(rig.fov));
     $('povFovVal').textContent = rig.fov >= 1 ? rig.fov.toFixed(1) + '°' : (rig.fov * 60).toFixed(1) + '′';
@@ -1612,18 +2049,9 @@ function updateSourceChip() {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Start
-window.addEventListener('resize', setPixelRatio);
-const startMode = readHash();
-setPixelRatio();
-buildSettings();
-updateLabelsText();
-buildTree();
-updateTimeUI();
-Promise.all([fitsReady, skyReady.catch(() => {})]).then(() => {
-  curTime = astroTime(simMs);
-  computePositions(curTime);
-  // initial camera: look at the focused body from above-ish, sunlit side
+// Initial view / reset view
+/** Look at the focused body from above-ish, on its sunlit side. */
+function placeInitialCamera() {
   const f = RT[rig.focusId];
   const toSun = sunRT.disp.clone().sub(f.disp).normalize();
   const dir = toSun.clone().multiplyScalar(0.6).add(new THREE.Vector3(0, 0.35, 0)).add(new THREE.Vector3().crossVectors(toSun, new THREE.Vector3(0, 1, 0)).multiplyScalar(0.7)).normalize();
@@ -1631,13 +2059,171 @@ Promise.all([fitsReady, skyReady.catch(() => {})]).then(() => {
   rig.offset.copy(dir).multiplyScalar(d);
   rig.pos.copy(f.disp).add(rig.offset);
   rig.lookAtDir(rig.offset.clone().negate(), new THREE.Vector3(0, 1, 0));
+}
+function prepOrbitView(focus: string) {
+  rig.transition = null;
+  if (rig.mode !== 'orbit') setMode('orbit');
+  rig.focusId = focus;
+  rig.povViewer = focus;
+  rig.pan.set(0, 0, 0);
+  rig.fov = 50;
+  rig.flySpeedMul = 1;
+}
+/**
+ * Reset view: from just behind the Earth, in the ecliptic plane, looking towards the Sun.
+ * Earth and Sun both sit on the horizontal mid-line, either side of the centre; ecliptic north is up.
+ */
+function resetView() {
+  prepOrbitView('earth');
+  const E = RT.earth;
+  const s = sunRT.disp.clone().sub(E.disp).setY(0).normalize(); // Earth → Sun, in the ecliptic plane
+  const theta = 22 * DEG; // angular separation of Sun and Earth on screen
+  const d = E.dispRadius * 9;
+  const Y = new THREE.Vector3(0, 1, 0);
+  const view = s.clone().applyAxisAngle(Y, theta); // camera looks at Earth along this, so the Sun appears theta to the side
+  rig.offset.copy(view).multiplyScalar(-d);
+  rig.pos.copy(E.disp).add(rig.offset);
+  // shift the pivot half-way towards the Sun so both are placed symmetrically about the screen centre
+  const side = s.clone().sub(view.clone().multiplyScalar(s.dot(view))).normalize();
+  rig.pan.copy(side).multiplyScalar(d * Math.tan(theta / 2));
+  rig.pos.add(rig.pan);
+  rig.lookAtDir(view, Y);
+  select('earth');
+  toast('Reset view — Earth → Sun, ecliptic horizontal');
+}
+/** Top view: look straight down on the ecliptic from above the Sun, framing every visible planet. */
+function topView() {
+  prepOrbitView('sun');
+  let ext = RT.earth.enabled ? RT.earth.disp.distanceTo(sunRT.disp) : sunRT.dispRadius * 20;
+  for (const rt of rts) if (rt.enabled && rt.def.parent === 'sun') ext = Math.max(ext, rt.disp.distanceTo(sunRT.disp));
+  const aspect = Math.min(1, window.innerWidth / window.innerHeight);
+  const d = (ext * 1.15) / Math.tan((rig.fov / 2) * DEG) / aspect;
+  rig.offset.set(0, d, 0);
+  rig.pos.copy(sunRT.disp).add(rig.offset);
+  rig.lookAtDir(new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 0, -1)); // ♈ (vernal equinox) to the right
+  select('sun');
+  toast('Top view — looking down on the ecliptic');
+}
+$('btnReset').addEventListener('click', resetView);
+$('btnTop').addEventListener('click', topView);
+
+// ------------------------------------------------------------------------------------------------
+// VR (WebXR)
+const pickV = new THREE.Vector3();
+function pickDir(dir: THREE.Vector3): string | null {
+  let best: string | null = null, bestScore = Infinity;
+  for (const rt of rts) {
+    if (!rt.enabled || !rt.group.visible) continue;
+    const v = pickV.copy(rt.disp).sub(rig.pos);
+    const d = v.length();
+    if (!(d > 0)) continue;
+    const ang = v.angleTo(dir);
+    const r = Math.max(Math.asin(Math.min(1, rt.dispRadius / d)), 2.2 * DEG);
+    if (ang < r) {
+      const score = ang / r + (rt.def.kind === 'moon' ? 0.3 : 0);
+      if (score < bestScore) { bestScore = score; best = rt.def.id; }
+    }
+  }
+  return best;
+}
+function setSurface(on: boolean) {
+  observer.surface = on;
+  saveObserver();
+  syncObserverUI();
+  if (on && rig.mode !== 'pov') viewFrom(selected);
+  else if (rig.mode === 'pov') rig.onModeChange('pov');
+}
+const vr: VRSystem = new VRSystem({
+  renderer, scene, skyScene, camera, rig,
+  frameUp: (out) => (rig.mode === 'pov' && observer.surface && rig.povUp ? out.copy(rig.povUp) : out.set(0, 1, 0)),
+  frameNorth: (out) => (rig.mode === 'pov' && observer.surface && rig.povUp ? surfaceNorth(out) : out.set(0, 0, -1)),
+  pickDir,
+  bodyPos: (id) => RT[id].disp.clone().sub(rig.pos),
+  label: (id) => {
+    const d = BODY_MAP[id];
+    const sub = settings.hindu && d.hindu ? (settings.devanagari && d.hinduDeva ? d.hinduDeva : d.hindu.split(' ')[0]) : '';
+    return { name: d.name, sub, moon: d.kind === 'moon' };
+  },
+  selected: () => selected,
+  select,
+  focus: (id) => { if (rig.mode === 'pov' && id === rig.povViewer) setMode('orbit'); focusBody(id); },
+  setMode,
+  surface: () => observer.surface,
+  setSurface,
+  viewFrom,
+  time: () => ({
+    date: $('tDate').textContent || '', sub: $('tDateUtc').textContent || '', rate: $('tRate').textContent || '',
+    playing, live: liveNow, unit: ($('tStepUnit') as HTMLSelectElement).selectedOptions[0]?.text || '',
+  }),
+  timeAct: (a) => {
+    if (a === 'play') togglePlay();
+    else if (a === 'slower') changeRate(-1);
+    else if (a === 'faster') changeRate(1);
+    else if (a === 'back') step(-1);
+    else if (a === 'fwd') step(1);
+    else if (a === 'now') goNow();
+    else if (a === 'reverse') reverse();
+    else if (a === 'unit') {
+      const sel = $('tStepUnit') as HTMLSelectElement;
+      sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
+      sel.dispatchEvent(new Event('change'));
+    }
+  },
+  info: () => lastInfo,
+  setting: (k) => settings[k],
+  toggle: toggleSetting,
+  bodyList: () => {
+    const cur = BODY_MAP[selected];
+    const sys = cur.kind === 'moon' ? cur.parent! : cur.id;
+    const it = (b: BodyDef, group: string): VRListItem => ({ id: b.id, name: b.name, color: b.color, group });
+    const moons = BODIES.filter((b) => b.parent === sys && b.kind === 'moon' && (!b.minor || settings.minorMoons));
+    return [
+      ...BODIES.filter((b) => b.kind === 'star').map((b) => it(b, 'Star')),
+      ...BODIES.filter((b) => b.kind === 'planet').map((b) => it(b, 'Planets')),
+      ...BODIES.filter((b) => b.kind === 'dwarf').map((b) => it(b, 'Dwarf planets')),
+      ...moons.map((b) => it(b, `Moons of ${BODY_MAP[sys].name}`)),
+    ];
+  },
+  resetView: () => { resetView(); vr.reframe('earth'); },
+  onSessionChange: (on) => {
+    document.body.classList.toggle('xr', on);
+    labelsEl.style.display = on ? 'none' : '';
+    $('btnVR').textContent = on ? 'Exit VR' : 'VR';
+    if (on) {
+      // star & marker sizes are in device pixels – headsets have far more of them per degree
+      markerMat.uniforms.pixelRatio.value = 1.6;
+      starMat.uniforms.pixelRatio.value = 1.6;
+    } else setPixelRatio();
+  },
+});
+vrToast = (m) => vr.toast(m);
+vr.onSupport = (ok) => $('btnVR').classList.toggle('hidden', !ok);
+$('btnVR').addEventListener('click', () => {
+  if (vr.presenting) vr.exit();
+  else vr.enter().catch((e) => toast('Could not start VR: ' + (e?.message || e)));
+});
+
+// ------------------------------------------------------------------------------------------------
+// Start
+window.addEventListener('resize', setPixelRatio);
+const startMode = readHash();
+setPixelRatio();
+buildSettings();
+updateLabelsText();
+updateSkyLabelText();
+buildTree();
+updateTimeUI();
+Promise.all([fitsReady, skyReady.catch(() => {})]).then(() => {
+  curTime = astroTime(simMs);
+  computePositions(curTime);
+  placeInitialCamera();
   rig.onModeChange('orbit');
   if (startMode === 'pov' || startMode === 'fly') setMode(startMode);
   select(selected);
   updateZodiac(curTime.tt);
-  requestAnimationFrame(frame);
+  renderer.setAnimationLoop(frame);
   setTimeout(() => $('loading').classList.add('done'), 300);
 });
 // expose for debugging
-(window as any).ss3d = { prof: () => prof, cpu: () => cpuMs, rig, RT, settings, setTime: (iso: string) => setTime(Date.parse(iso)), horizons };
+(window as any).ss3d = { prof: () => prof, cpu: () => cpuMs, rig, RT, settings, setTime: (iso: string) => setTime(Date.parse(iso)), horizons, vr, observer, setMode, viewFrom };
 void tmpQ;

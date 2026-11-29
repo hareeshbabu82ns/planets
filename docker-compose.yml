@@ -1,0 +1,70 @@
+# Production stack.
+#
+#   docker compose up -d                  # app only, http://<host>:5501
+#   docker compose --profile tls up -d    # + Caddy with automatic HTTPS (needed for VR / WebXR)
+#
+# By default the image is built locally. To run the image published by GitHub Actions instead,
+# set PLANETS_IMAGE (e.g. in .env, see .env.example) and use `docker compose pull && docker compose up -d`.
+name: planets
+
+services:
+  planets:
+    image: ${PLANETS_IMAGE:-planets:local}
+    build:
+      context: .
+    pull_policy: ${PLANETS_PULL_POLICY:-missing}
+    restart: unless-stopped
+    environment:
+      PORT: 5501
+      HOST: 0.0.0.0
+    ports:
+      - "${PLANETS_BIND:-0.0.0.0}:${PLANETS_PORT:-5501}:5501"
+    volumes:
+      - horizons-cache:/app/.cache # JPL Horizons responses, survives upgrades
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5501/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # HTTPS reverse proxy (optional). Browsers only allow WebXR (VR) on secure origins, so a
+  # headset needs https://. Point DNS for $DOMAIN at this host and open ports 80/443.
+  caddy:
+    image: caddy:2-alpine
+    profiles: [tls]
+    restart: unless-stopped
+    depends_on:
+      planets:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  horizons-cache:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,12 @@
+node_modules
+dist
+.cache
+.git
+.github
+.env
+*.log
+Dockerfile
+docker-compose*.yml
+deploy
+scripts
+README.md
