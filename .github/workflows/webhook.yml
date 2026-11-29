@@ -10,6 +10,11 @@ jobs:
     name: POST to webhook
     runs-on: ubuntu-latest
     steps:
+      - name: Show Env
+        env:
+          DEPLOYMENT_HOST: ${{ vars.DEPLOYMENT_HOST }}
+        run: |
+          echo "host ${DEPLOYMENT_HOST}"
       - name: Trigger deployment
         env:
           DEPLOYMENT_HOST: ${{ vars.DEPLOYMENT_HOST }}
