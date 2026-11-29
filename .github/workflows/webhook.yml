@@ -11,14 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     environment: prod
     steps:
-      - name: Show Env
-        env:
-          DEPLOYMENT_HOST: ${{ vars.DEPLOYMENT_HOST }}
-        run: |
-          echo "host ${DEPLOYMENT_HOST}"
       - name: Trigger deployment
         env:
-          DEPLOYMENT_HOST: ${{ vars.DEPLOYMENT_HOST }}
+          DEPLOYMENT_HOST: ${{ secrets.DEPLOYMENT_HOST }}
           DEPLOYMENT_APP_UUID: ${{ secrets.DEPLOYMENT_APP_UUID }}
           DEPLOYMENT_TOKEN: ${{ secrets.DEPLOYMENT_TOKEN }}
         run: |    
