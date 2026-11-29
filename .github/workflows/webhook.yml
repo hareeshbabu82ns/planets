@@ -1,43 +1,24 @@
-# name: Notify webhook
+name: Deploy webhook
 
-# on:
-#   push:
-#     branches: [main]
-#   workflow_dispatch:
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 
-# jobs:
-#   notify:
-#     name: POST to webhook
-#     runs-on: ubuntu-latest
-#     steps:
-#       - name: Send webhook
-#         env:
-#           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}       # required: repo secret with the endpoint URL
-#           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }} # optional: signs the body (X-Hub-Signature-256)
-#           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-#           COMPARE_URL: ${{ github.event.compare }}
-#         run: |
-#           [ -n "$WEBHOOK_URL" ] || { echo "::error::secret WEBHOOK_URL is not set"; exit 1; }
-
-#           payload=$(jq -cn \
-#             --arg event   "push" \
-#             --arg repo    "$GITHUB_REPOSITORY" \
-#             --arg ref     "$GITHUB_REF" \
-#             --arg branch  "$GITHUB_REF_NAME" \
-#             --arg sha     "$GITHUB_SHA" \
-#             --arg actor   "$GITHUB_ACTOR" \
-#             --arg message "$COMMIT_MESSAGE" \
-#             --arg compare "$COMPARE_URL" \
-#             --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-#             '{event:$event, repository:$repo, ref:$ref, branch:$branch, sha:$sha,
-#               actor:$actor, message:$message, compare:$compare, run_url:$run_url}')
-
-#           headers=(-H "Content-Type: application/json" -H "X-GitHub-Event: push")
-#           if [ -n "$WEBHOOK_SECRET" ]; then
-#             sig=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/^.* //')
-#             headers+=(-H "X-Hub-Signature-256: sha256=$sig")
-#           fi
-
-#           curl -fsS --retry 3 --retry-delay 5 --max-time 30 \
-#             -X POST "${headers[@]}" --data "$payload" "$WEBHOOK_URL"
-#           echo "webhook delivered for $GITHUB_SHA"
+jobs:
+  deploy:
+    name: POST to webhook
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger deployment
+        env:
+          DEPLOYMENT_HOST: ${{ secrets.DEPLOYMENT_HOST }}
+          DEPLOYMENT_APP_UUID: ${{ secrets.DEPLOYMENT_APP_UUID }}
+          DEPLOYMENT_TOKEN: ${{ secrets.DEPLOYMENT_TOKEN }}
+        run: |    
+          curl -v -L --location-trusted \
+            --fail --silent --show-error \
+            --post301 --post302 --post303 \
+            --request POST \
+            --header "Authorization: Bearer ${DEPLOYMENT_TOKEN}" \
+            "https://${DEPLOYMENT_HOST}/api/v1/deploy?uuid=${DEPLOYMENT_APP_UUID}&force=false"
