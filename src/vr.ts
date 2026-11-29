@@ -35,6 +35,10 @@ export interface VRHost {
   surface(): boolean;
   /** what stays level on a surface: the ecliptic (Sun & planets) or the local horizon */
   level(): 'ecliptic' | 'horizon';
+  /** View-from lock: '' | 'sun' | 'moon', and the body actually being tracked right now */
+  lock(): string;
+  lockTarget(): string | null;
+  cycleLock(): void;
   toggleLevel(): void;
   setSurface(on: boolean): void;
   viewFrom(id: string): void;
@@ -195,6 +199,8 @@ export class VRSystem {
   private labels = new Map<string, { s: THREE.Sprite; frame: number; key: string }>();
   private labelFrame = 0;
   private frameKey = '';
+  private trackKey = '';
+  private trackYaw = 0;
   private savedFov = 50;
   private headPos = new THREE.Vector3();
   private headQ = new THREE.Quaternion();
@@ -485,6 +491,16 @@ export class VRSystem {
     }
     this.lastFrameUp.copy(this.U);
     if (this.lock) { this.U.copy(this.lock.U); this.N.copy(this.lock.N); }
+    // View-from lock on the Sun / Moon: turn with the target so it stays where it is in view
+    // (yaw only – the horizon stays level; snap turns and drags still work on top)
+    const lt = this.h.lockTarget();
+    const tk = `${lt}|${key}|${!!this.lock}`;
+    if (lt && this.trackKey === tk) {
+      const ty = this.yawOfWorld(this.h.bodyPos(lt));
+      this.yaw += angDiff(ty, this.trackYaw);
+      this.trackYaw = ty;
+    } else if (lt) { this.trackYaw = this.yawOfWorld(this.h.bodyPos(lt)); this.trackKey = tk; }
+    else this.trackKey = '';
     camera.near = XR_NEAR;
     camera.far = 1e12;
     this.applyDolly();
@@ -768,7 +784,8 @@ export class VRSystem {
       B('pov', 210, 'View from…', () => h.viewFrom(h.selected()), m === 'pov' ? 'on' : undefined);
       B('surf', 190, 'On surface', () => h.setSurface(!h.surface()), m === 'pov' && h.surface() ? 'on' : undefined);
       B('level', 200, h.level() === 'ecliptic' ? 'Level: ecliptic' : 'Level: horizon', () => h.toggleLevel(), undefined, 30);
-      B('go', 1240 - x, `Go to ${h.label(h.selected()).name}`, () => h.focus(h.selected()));
+      const lk = h.lock();
+      B('lock', 1240 - x, lk ? `Lock: ${lk === 'sun' ? 'Sun' : 'Moon'}` : 'Lock: off', () => h.cycleLock(), lk ? 'on' : undefined, 30);
       x = 40; yRow = y1 + 2 * (bh + 18);
       B('labels', 140, 'Labels', () => h.toggle('labels'), h.setting('labels') ? 'on' : undefined);
       B('orbits', 140, 'Orbits', () => h.toggle('orbits'), h.setting('orbits') ? 'on' : undefined);
@@ -833,7 +850,7 @@ export class VRSystem {
       }
     }));
 
-    this.help = add(new Panel(1100, 1090, 0.62, { yaw: 0, elev: -4 * DEG, dist: 1.4, follow: 60 * DEG, dimmed: 0.6 }, (p) => {
+    this.help = add(new Panel(1100, 1150, 0.62, { yaw: 0, elev: -4 * DEG, dist: 1.4, follow: 60 * DEG, dimmed: 0.6 }, (p) => {
       p.bg();
       p.text('VR controls', 40, 62, 50, '#fff', 'left', 700);
       p.button('x', 1100 - 100, 22, 76, 76, '×', () => this.show(this.help, false), undefined, 40);
@@ -852,6 +869,7 @@ export class VRSystem {
         ['Left stick click', 're-centre the panels'],
         ['Look down', 'time & mode menu'],
         ['Level (menu)', 'on a surface: keep the ecliptic or the horizon level'],
+        ['Lock (menu)', 'View from: keep the Sun or the Moon in view'],
       ];
       let y = 150;
       for (const [a, b] of rows) { p.text(a, 40, y, 30, '#ffc857', 'left', 600, 400); p.text(b, 460, y, 30, '#dfe7f5', 'left', 400, 600); y += 60; }

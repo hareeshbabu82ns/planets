@@ -600,9 +600,11 @@ const grid = new THREE.Group();
 // few metres above the surface it would only fill the lower half of the view.
 const HORIZON_R = 1e4;
 const horizonGroup = new THREE.Group();
+const horizonMat = new THREE.LineBasicMaterial({ color: 0x7fd4a8, transparent: true, opacity: 0.5, depthWrite: false });
+let horizonAlpha = 1;
 const horizonSprites: THREE.Sprite[] = [];
 {
-  const mat = new THREE.LineBasicMaterial({ color: 0x7fd4a8, transparent: true, opacity: 0.5, depthWrite: false });
+  const mat = horizonMat;
   const pts: THREE.Vector3[] = [];
   for (let i = 0; i <= 256; i++) pts.push(new THREE.Vector3(Math.cos((i / 256) * 2 * Math.PI), 0, Math.sin((i / 256) * 2 * Math.PI)));
   horizonGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat));
@@ -647,10 +649,19 @@ function surfaceNorth(out: THREE.Vector3) {
   }
   return out.normalize();
 }
-function updateHorizon(xr: boolean) {
-  const on = rig.mode === 'pov' && observer.surface && !!rig.povUp;
+/** sim seconds per real second, smoothed: covers playback rate, timeline scrubbing and rapid stepping */
+let simSpeed = 0, prevSimMs = 0;
+function updateHorizon(xr: boolean, dt: number) {
+  simSpeed += (Math.abs(simMs - prevSimMs) / 1000 / Math.max(dt, 1e-3) - simSpeed) * Math.min(1, dt * 6);
+  prevSimMs = simMs;
+  // the horizon spins with the planet: during fast time / scrubbing (> 20 min per second) fade it out
+  const fast = simSpeed > 1200;
+  horizonAlpha = Math.max(0, Math.min(1, horizonAlpha + (fast ? -dt * 4 : dt * 1.5)));
+  const on = rig.mode === 'pov' && observer.surface && !!rig.povUp && horizonAlpha > 0.01;
   horizonGroup.visible = on;
   if (!on) return;
+  horizonMat.opacity = 0.5 * horizonAlpha;
+  for (const sp of horizonSprites) sp.material.opacity = horizonAlpha;
   const up = rig.povUp!.clone().normalize();
   const north = surfaceNorth(new THREE.Vector3());
   const east = new THREE.Vector3().crossVectors(north, up).normalize();
@@ -1116,6 +1127,27 @@ $('povTarget').addEventListener('change', (e) => {
   if (v) select(v);
 });
 $('povFov').addEventListener('input', (e) => { rig.fov = Math.pow(10, Number((e.target as HTMLInputElement).value)); });
+
+// Lock the View-from camera on the Sun or the Moon (it keeps tracking while time runs)
+let povLock: '' | 'sun' | 'moon' = (localStorage.getItem('ss3d.povLock') as '' | 'sun' | 'moon') || '';
+function povLockTarget(): string | null {
+  if (rig.mode !== 'pov' || !povLock || povLock === rig.povViewer || !RT[povLock].enabled) return null;
+  return povLock;
+}
+function setPovLock(v: '' | 'sun' | 'moon') {
+  povLock = v;
+  localStorage.setItem('ss3d.povLock', v);
+  ($('povLock') as HTMLSelectElement).value = v;
+  if (v === 'moon' && !RT.moon.enabled) { settings.earthMoon = true; saveSettings(); buildSettings(); computePositions(curTime); }
+  if (v) {
+    rig.lookTarget = v;
+    ($('povTarget') as HTMLSelectElement).value = v;
+    if (vr.presenting) vr.face(RT[v].disp.clone().sub(rig.pos));
+  }
+  toast(v ? `View locked on the ${v === 'sun' ? 'Sun' : 'Moon'}` : 'View lock off');
+}
+($('povLock') as HTMLSelectElement).value = povLock;
+$('povLock').addEventListener('change', (e) => setPovLock((e.target as HTMLSelectElement).value as '' | 'sun' | 'moon'));
 
 // Surface observer (view from a latitude/longitude on the viewer body)
 const observer: { surface: boolean; lat: number; lon: number } = {
@@ -1835,6 +1867,8 @@ function frame(now: number) {
   computePositions(curTime);
   prof.pos = prof.pos * 0.95 + (performance.now() - pA) * 0.05;
   updateObserver();
+  const lockT = povLockTarget();
+  if (lockT) rig.lookTarget = lockT;
   vr.input(dt);
   rig.update(dt);
 
@@ -1861,7 +1895,7 @@ function frame(now: number) {
   let H = window.innerHeight, W = window.innerWidth;
   let pxPerRad = H / 2 / Math.tan((rig.fov * DEG) / 2);
   if (xr) ({ W, H, pxPerRad } = vr.viewport());
-  updateHorizon(xr);
+  updateHorizon(xr, dt);
   shared.sunPos.value.copy(sunRT.disp).sub(camPos);
   shared.sunRadius.value = sunRT.def.radius; // true solar radius => physically correct umbra/penumbra
   shared.ambient.value = settings.ambient;
@@ -2188,6 +2222,9 @@ const vr: VRSystem = new VRSystem({
   frameUp: (out) => (horizonLevel() ? out.copy(rig.povUp!) : out.set(0, 1, 0)),
   frameNorth: (out) => (horizonLevel() ? surfaceNorth(out) : out.set(0, 0, -1)),
   level: () => vrLevel,
+  lock: () => povLock,
+  lockTarget: povLockTarget,
+  cycleLock: () => setPovLock(povLock === '' ? 'sun' : povLock === 'sun' ? 'moon' : ''),
   toggleLevel: () => {
     vrLevel = vrLevel === 'ecliptic' ? 'horizon' : 'ecliptic';
     localStorage.setItem('ss3d.vr.level', vrLevel);
@@ -2281,5 +2318,5 @@ Promise.all([fitsReady, skyReady.catch(() => {})]).then(() => {
   setTimeout(() => $('loading').classList.add('done'), 300);
 });
 // expose for debugging
-(window as any).ss3d = { prof: () => prof, cpu: () => cpuMs, rig, RT, settings, setTime: (iso: string) => setTime(Date.parse(iso)), horizons, vr, observer, setMode, viewFrom };
+(window as any).ss3d = { prof: () => prof, cpu: () => cpuMs, rig, RT, settings, setTime: (iso: string) => setTime(Date.parse(iso)), horizons, vr, observer, setMode, viewFrom, horizon: () => ({ simSpeed, horizonAlpha, visible: horizonGroup.visible }) };
 void tmpQ;
