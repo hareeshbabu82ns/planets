@@ -9,6 +9,7 @@ jobs:
   deploy:
     name: POST to webhook
     runs-on: ubuntu-latest
+    environment: prod
     steps:
       - name: Show Env
         env:
