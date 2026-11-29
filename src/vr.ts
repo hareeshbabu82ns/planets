@@ -33,6 +33,9 @@ export interface VRHost {
   focus(id: string): void;
   setMode(m: CamMode): void;
   surface(): boolean;
+  /** what stays level on a surface: the ecliptic (Sun & planets) or the local horizon */
+  level(): 'ecliptic' | 'horizon';
+  toggleLevel(): void;
   setSurface(on: boolean): void;
   viewFrom(id: string): void;
   time(): { date: string; sub: string; rate: string; playing: boolean; live: boolean; unit: string };
@@ -449,7 +452,7 @@ export class VRSystem {
     if (!this.presenting) return;
     const { camera, renderer, rig } = this.h;
     const gaze = () => tmpV3.set(0, 0, -1).applyQuaternion(this.headQ).applyQuaternion(this.dolly.quaternion).clone();
-    const key = `${rig.mode}|${this.h.surface()}|${rig.povViewer}`;
+    const key = `${rig.mode}|${this.h.surface()}|${rig.povViewer}|${this.h.level()}`;
     const prevU = this.U.clone(), prevN = this.N.clone();
     this.computeFrame(true);
     if (key !== this.frameKey) {
@@ -764,6 +767,7 @@ export class VRSystem {
       B('fly', 175, 'Free fly', () => h.setMode('fly'), m === 'fly' ? 'on' : undefined);
       B('pov', 210, 'View from…', () => h.viewFrom(h.selected()), m === 'pov' ? 'on' : undefined);
       B('surf', 190, 'On surface', () => h.setSurface(!h.surface()), m === 'pov' && h.surface() ? 'on' : undefined);
+      B('level', 200, h.level() === 'ecliptic' ? 'Level: ecliptic' : 'Level: horizon', () => h.toggleLevel(), undefined, 30);
       B('go', 1240 - x, `Go to ${h.label(h.selected()).name}`, () => h.focus(h.selected()));
       x = 40; yRow = y1 + 2 * (bh + 18);
       B('labels', 140, 'Labels', () => h.toggle('labels'), h.setting('labels') ? 'on' : undefined);
@@ -829,7 +833,7 @@ export class VRSystem {
       }
     }));
 
-    this.help = add(new Panel(1100, 1000, 0.62, { yaw: 0, elev: -4 * DEG, dist: 1.4, follow: 60 * DEG, dimmed: 0.6 }, (p) => {
+    this.help = add(new Panel(1100, 1090, 0.62, { yaw: 0, elev: -4 * DEG, dist: 1.4, follow: 60 * DEG, dimmed: 0.6 }, (p) => {
       p.bg();
       p.text('VR controls', 40, 62, 50, '#fff', 'left', 700);
       p.button('x', 1100 - 100, 22, 76, 76, '×', () => this.show(this.help, false), undefined, 40);
@@ -847,6 +851,7 @@ export class VRSystem {
         ['Right stick click', 'play / pause'],
         ['Left stick click', 're-centre the panels'],
         ['Look down', 'time & mode menu'],
+        ['Level (menu)', 'on a surface: keep the ecliptic or the horizon level'],
       ];
       let y = 150;
       for (const [a, b] of rows) { p.text(a, 40, y, 30, '#ffc857', 'left', 600, 400); p.text(b, 460, y, 30, '#dfe7f5', 'left', 400, 600); y += 60; }

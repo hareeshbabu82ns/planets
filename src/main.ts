@@ -344,7 +344,47 @@ const zodiacGroup = new THREE.Group();
 const zodiacTicks = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xb48cf0, transparent: true, opacity: 0.6, depthWrite: false }));
 zodiacGroup.add(zodiacTicks);
 type SkyKind = 'rashi' | 'nak' | 'rfig' | 'star';
-const skyLabels: { el: HTMLDivElement; dir: THREE.Vector3; kind: SkyKind }[] = [];
+const skyLabels: { el: HTMLDivElement; dir: THREE.Vector3; kind: SkyKind; sprite?: THREE.Sprite; spriteKey?: string }[] = [];
+const SKY_LABEL_COLORS: Record<SkyKind, [string, string]> = {
+  rashi: ['#c8a2ff', '#b48cf0'], nak: ['#ffd38a', '#d9a45a'], rfig: ['#d6bcff', '#b48cf0'], star: ['#a8e2ff', '#6fb7ff'],
+};
+/** VR: a sky label as a sprite on the sky sphere (the sky pass is drawn behind the planets) */
+function placeSkySprite(sl: (typeof skyLabels)[number], on: boolean) {
+  if (!on) { if (sl.sprite) sl.sprite.visible = false; return; }
+  const name = sl.el.querySelector('.n')?.textContent || '', sub = sl.el.querySelector('.h')?.textContent || '';
+  const key = name + '|' + sub;
+  if (!sl.sprite) {
+    sl.sprite = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false, depthWrite: false, toneMapped: false }));
+    sl.sprite.renderOrder = 6;
+    sl.sprite.frustumCulled = false;
+    skyScene.add(sl.sprite);
+  }
+  if (sl.spriteKey !== key) {
+    sl.spriteKey = key;
+    const c = document.createElement('canvas');
+    c.width = 512; c.height = 128;
+    const g = c.getContext('2d')!;
+    const [c1, c2] = SKY_LABEL_COLORS[sl.kind];
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.shadowColor = '#000';
+    g.shadowBlur = 8;
+    g.font = `500 ${sl.kind === 'rashi' ? 48 : 42}px system-ui, 'Noto Sans Devanagari', sans-serif`;
+    g.fillStyle = c1;
+    g.fillText(name, 256, sub ? 44 : 64, 500);
+    if (sub) { g.font = `400 32px system-ui, 'Noto Sans Devanagari', sans-serif`; g.fillStyle = c2; g.fillText(sub, 256, 96, 500); }
+    const m = sl.sprite.material;
+    m.map?.dispose();
+    m.map = new THREE.CanvasTexture(c);
+    m.map.colorSpace = THREE.SRGBColorSpace;
+    m.opacity = sl.kind === 'rfig' ? 0.75 : 0.9;
+    m.needsUpdate = true;
+  }
+  const r = SKY_R * 0.98, h = r * (sl.kind === 'rashi' ? 2.6 : 2.2) * DEG; // ~2.4° tall
+  sl.sprite.position.copy(sl.dir).normalize().multiplyScalar(r);
+  sl.sprite.scale.set(h * 4, h, 1);
+  sl.sprite.visible = true;
+}
 function addSkyLabel(kind: SkyKind, dir = new THREE.Vector3()) {
   const el = document.createElement('div');
   el.className = `lbl sky ${kind}`;
@@ -1991,6 +2031,13 @@ function frame(now: number) {
   const skyOn: Record<SkyKind, boolean> = { rashi: settings.zodiac, nak: settings.nakshatras, rfig: settings.rashiFigures, star: settings.hinduStars };
   for (const sl of skyLabels) {
     let showL = false;
+    if (xr) {
+      // DOM labels are invisible inside a headset: draw them as sprites on the sky sphere
+      placeSkySprite(sl, skyOn[sl.kind]);
+      sl.el.style.display = 'none';
+      continue;
+    }
+    if (sl.sprite) sl.sprite.visible = false;
     if (skyOn[sl.kind]) {
       projV.copy(sl.dir).applyMatrix4(skyCam.matrixWorldInverse);
       if (projV.z < 0) {
@@ -2126,6 +2173,9 @@ function pickDir(dir: THREE.Vector3): string | null {
   }
   return best;
 }
+// On a surface the VR view can keep either the local horizon or the ecliptic (Sun & planets) level
+let vrLevel: 'ecliptic' | 'horizon' = localStorage.getItem('ss3d.vr.level') === 'horizon' ? 'horizon' : 'ecliptic';
+const horizonLevel = () => vrLevel === 'horizon' && rig.mode === 'pov' && observer.surface && !!rig.povUp;
 function setSurface(on: boolean) {
   observer.surface = on;
   saveObserver();
@@ -2135,8 +2185,14 @@ function setSurface(on: boolean) {
 }
 const vr: VRSystem = new VRSystem({
   renderer, scene, skyScene, camera, rig,
-  frameUp: (out) => (rig.mode === 'pov' && observer.surface && rig.povUp ? out.copy(rig.povUp) : out.set(0, 1, 0)),
-  frameNorth: (out) => (rig.mode === 'pov' && observer.surface && rig.povUp ? surfaceNorth(out) : out.set(0, 0, -1)),
+  frameUp: (out) => (horizonLevel() ? out.copy(rig.povUp!) : out.set(0, 1, 0)),
+  frameNorth: (out) => (horizonLevel() ? surfaceNorth(out) : out.set(0, 0, -1)),
+  level: () => vrLevel,
+  toggleLevel: () => {
+    vrLevel = vrLevel === 'ecliptic' ? 'horizon' : 'ecliptic';
+    localStorage.setItem('ss3d.vr.level', vrLevel);
+    toast(vrLevel === 'ecliptic' ? 'Ecliptic level: Sun & planets on a horizontal band' : 'Horizon level: real local horizon');
+  },
   pickDir,
   bodyPos: (id) => RT[id].disp.clone().sub(rig.pos),
   label: (id) => {
